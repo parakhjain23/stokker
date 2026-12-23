@@ -27,7 +27,8 @@ Schedule:
 
 ## How a recommendation is made
 
-1. Twelve coded strategies are backtested on 8 years of data, net of costs. The test is kept honest: a trade is
+1. Thirteen coded strategies are backtested on 8 years of data, net of real Indian charges and slippage for a
+   ₹10,000 trade (`stockkk/costs.py`, about 0.8% to buy and sell). The test is kept honest: a trade is
    bought at the next day's open (the scan runs after the close), and only in stocks that were liquid on that day.
    A strategy is active only if it is profitable both in the first 6 years and in the last 2 (the hold-out).
    Trend strategies also stand aside when market breadth is weak (see `docs/research.md`).
@@ -40,8 +41,25 @@ Schedule:
 5. A candidate becomes a tracked call only if all of these hold:
    - its strategy is active (proven in both backtest windows, not switched off by live results);
    - Gemini says TAKE and the win probability is at least 40%;
+   - the company's health is not weak (return on equity, growth and debt, counted, never scored);
    - risk-reward and expected result clear the thresholds in `stockkk/config.py`.
    Otherwise the horizon shows NO TRADE.
 6. Open calls are graded each evening against real prices. A setup that underperforms live is switched off.
+
+## Monthly basket
+
+A separate paper portfolio (`stockkk/basket.py`, page "Monthly basket"), ported from tradelab's FIP rule.
+On the last trading day of each month: from the 300 most traded shares take the 100 that rose most over
+12 months (skipping the last month), hold the 30 that rose most steadily, keep a holding while it stays in the
+top 45, and trade at the next open. When the Nifty 50 is below its 200-day average, hold cash.
+It has no stop-loss on single stocks. The page shows the paper basket (₹10,00,000 from 2026-12-23), what it
+would hold if the month ended today, and the same rule on past prices against the Nifty.
+
+## Market mode
+
+Shown in the regime banner and given to Gemini, tradelab's rule: Nifty below its 200-day average or under 30% of
+stocks above theirs = sit out; under 40% above their 50-day average = test small; new 52-week lows at or above
+new highs = tired; otherwise full. It does not switch strategies on or off: `momentum_top20_soft` tested that
+and failed the hold-out (see `docs/research.md`).
 
 Tests: `.venv/bin/python -m pytest -q`

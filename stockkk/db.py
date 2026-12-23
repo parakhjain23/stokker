@@ -1,4 +1,5 @@
 import sqlite3
+from pathlib import Path
 from datetime import datetime, timezone
 
 from stockkk import config
@@ -49,10 +50,39 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")  # dashboard reads while the worker writes
     con.executescript(SCHEMA)
     have = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
-    for col in ("status TEXT DEFAULT 'OPEN'", "closed_on TEXT", "exit_price REAL", "result_r REAL"):
+    for col in ("status TEXT DEFAULT 'OPEN'", "closed_on TEXT", "exit_price REAL", "result_r REAL", "health TEXT"):
         if col.split()[0] not in have:  # outcome of every match, so the diary can also follow the ones not recommended
             con.execute(f"ALTER TABLE candidates ADD COLUMN {col}")
     return con
+
+
+WIPED = ("recommendations", "candidates", "news", "runs")
+
+
+def fresh_start(con, tag: str) -> bool:
+    """Empty the diary (calls and followed matches), the news and the job log, once per `tag`.
+    Prices, fundamentals, splits and backtest results stay. The emptied tables are first copied to
+    before-fresh-start-<tag>.db next to the database, so the old diary can still be read."""
+    key = f"fresh_start_{tag}"
+    if get_meta(con, key)[0]:
+        return False
+    con.commit()
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    if path:  # an in-memory database has no file to sit next to
+        con.execute("ATTACH DATABASE ? AS bak", (str(Path(path).with_name(f"before-fresh-start-{tag}.db")),))
+        for t in WIPED:
+            con.execute(f"CREATE TABLE IF NOT EXISTS bak.{t} AS SELECT * FROM {t}")
+        con.commit()
+        con.execute("DETACH DATABASE bak")
+    con.execute("BEGIN IMMEDIATE")  # one step: another connection must not put the no-delete rule back half-way
+    con.execute("DROP TRIGGER recs_no_delete")
+    for t in WIPED:
+        con.execute(f"DELETE FROM {t}")
+    con.execute("UPDATE setup_stats SET live_trades=0, live_hit_rate=NULL, live_avg_r=NULL")
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?,?)", (key, now(), now()))  # same step: never wipes twice
+    con.commit()
+    con.executescript(SCHEMA)  # puts the no-delete rule back
+    return True
 
 
 def now() -> str:

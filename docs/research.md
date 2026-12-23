@@ -115,3 +115,69 @@ with and without the gate). The one kept reuses the app's existing gate, hold an
 4. Compare with the Nifty and with "any liquid stock", not with zero.
 5. No change that raises results by making fills, costs or the stock list less realistic.
 6. Review after 100 closed live calls: win rate and R per strategy, and AI TAKE vs SKIP. Until then, no tuning.
+
+## Taken from tradelab, 2026-12-23
+
+tradelab is a sister research project. Four things were ported; numbers are from this app's own run on
+Yahoo prices to 2026-12-23.
+
+### Real charges (`stockkk/costs.py`)
+
+The flat 0.2% round trip (0.05% intraday) was replaced by tradelab's charge table: STT, stamp duty, exchange and
+SEBI fees, brokerage 0.1% capped at ₹20 an order, ₹20 DP charge on a sell, 18% GST, and slippage that grows with
+order size. For the diary's ₹10,000 trade that is 0.80% delivery and 0.38% intraday; at ₹50,000 it is 0.48%,
+at ₹1,00,000 0.41%. Small trades pay more because the fixed charges are a bigger share.
+
+Effect on the same backtest (hold-out = last 2 years):
+
+| Strategy | Hold-out before | Hold-out with real charges | Active |
+|---|---|---|---|
+| momentum_top20 | +0.11R | 353 trades, +0.05R | yes |
+| rs_leader_swing | +0.04R | 2,132 trades, -0.02R | no (was yes) |
+| every other strategy | negative | more negative | no |
+
+One strategy is left active. That is the honest count at this trade size.
+
+### Softer market switch (`momentum_top20_soft`)
+
+tradelab stops new buys only in "sit out" (Nifty below its 200-day average, or under 30% of stocks above
+theirs). This app's switch is stricter (breadth over 40% and rising). The new strategy trades the same top 20
+only on days the strict switch is off and the market is not in sit out, so its result is the value of
+loosening the switch: 1,410 trades, first 6 years +0.08R, hold-out 252 trades -0.17R. It failed, so the strict
+switch stays. The market mode is shown and given to the AI, nothing more.
+
+### Company health
+
+Three counted families with tradelab's thresholds on Yahoo's numbers: return on equity (for at 15%, against at
+8%), growth (revenue and profit, for at +10%, against at 0), debt to equity (for at 0.3, against at 1.0, lenders
+exempt). Weak = quality and growth both against, or half the families against. A weak company is ranked but
+never recommended. Not backtested: there is no history of fundamentals here. The diary's "Company health" table
+will show whether it helps. Growth is Yahoo's latest quarter against a year ago, not tradelab's four quarters.
+
+### Monthly basket (`stockkk/basket.py`)
+
+tradelab's FIP rule, ported line by line (universe 300, pool 100, hold 30, buffer 45, Nifty 200-day trend
+filter, next-open fills, 2% participation cap, charges and slippage as above, ₹10,00,000).
+
+| | Basket | Nifty 50 |
+|---|---|---|
+| Growth a year, 2019-12 to 2026-12 | +23.8% | +11.4% |
+| Worst fall | -22.9% | -38.4% |
+| 2020 / 2021 / 2022 | +43.7 / +82.4 / -4.3% | +14.9 / +24.1 / +4.3% |
+| 2023 / 2024 / 2025 / 2026 | +25.5 / +33.1 / +10.9 / -6.8% | +20.0 / +8.8 / +10.5 / -2.3% |
+
+986 orders, ₹1.3 lakh of charges, 24 of 85 months in cash, Sharpe 1.33.
+
+Read this with care:
+- tradelab's own run of the same rule, on exchange data that includes dead companies, from 2012, made +17.0% a
+  year with a -34% worst fall. Ours is higher because Yahoo has only today's survivors and the window is shorter
+  and kinder. Expect closer to tradelab's number, or less.
+- It lost to the Nifty in 2022 and 2026 and only matched it in 2025.
+- No stop-loss on single stocks. Protection is 30 stocks, the monthly check and the move to cash.
+- No tax, and the Nifty line leaves out dividends (about 1.3% a year in its favour).
+- The rule was not tuned here; every number is tradelab's. The paper basket starts empty on 2026-12-23 and
+  first trades at the open after December's last session. It is a replay of the rule on current prices, not a
+  stored ledger.
+
+Not taken: tradelab's exchange data feed (needs a key from its owner), half-size buying by market mode (the
+diary uses one trade size), and its weekly self-review.

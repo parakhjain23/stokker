@@ -148,3 +148,11 @@ def test_stale_and_illiquid_excluded(world, monkeypatch):  # Covers AE1
     monkeypatch.setattr(ai, "assess", fake)
     engine.run(con, prices)
     assert seen["swing"] == ["AAA"]
+
+
+def test_weak_company_is_ranked_but_never_recommended():
+    con = db.connect(":memory:")
+    cands = [{**_cand("A"), "health": "weak"}, {**_cand("B"), "health": "ok"}]
+    assert engine.publish(con, "swing", cands, {"A": _a("A"), "B": _a("B")}, "2026-12-23") == 1
+    assert [tuple(r) for r in con.execute("SELECT symbol, health, recommended FROM candidates ORDER BY symbol")] == [
+        ("A", "weak", 0), ("B", "ok", 1)]

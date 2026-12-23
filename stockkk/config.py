@@ -32,6 +32,15 @@ BACKTEST_PERIOD = "8y"      # long enough to cover several market regimes
 DAILY_PERIOD = "1mo"        # the evening top-up fetch
 MOM_UNIVERSE = 500          # momentum_top20 ranks the 500 most-traded stocks of the day
 MOM_TOP = 20
+# Market mode, tradelab's rule (config/trading.yaml and readings.ts there, read 2026-12-23)
+SIT_OUT_ABOVE200 = 0.30     # under 30% of stocks above their 200-day average, or Nifty below its own: sit out
+TEST_SMALL_ABOVE50 = 0.40   # under 40% above their 50-day average: test small
+# Monthly basket: tradelab's FIP reference rule (config/strategies/fip.yaml there). "start" is the first day the
+# paper basket may act on a month-end; history before it is shown only as a backtest.
+BASKET = {"universe": 300, "pool": 100, "holdings": 30, "buffer": 45, "sma": 200, "min_sessions": 100,
+          "participation": 0.02, "capital": 1_000_000, "start": "2026-12-23"}
+# Company health, tradelab's thresholds (config/ratings.yaml there). Yahoo gives debt/equity in percent.
+HEALTH = {"roe": (0.15, 0.08), "growth": (0.10, 0.0), "debt_to_equity": (30, 100)}
 
 # Yahoo symbols -> display name. GIFT Nifty is not on Yahoo, so it is shown as unavailable.
 INDICES = {

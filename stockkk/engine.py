@@ -7,7 +7,7 @@ from collections.abc import Mapping
 import numpy as np
 import pandas as pd
 
-from stockkk import ai, config, data, db, indicators, news, setups
+from stockkk import ai, basket, config, data, db, indicators, news, setups
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +20,7 @@ class Frames(Mapping):
     mom_pos  1 = strongest: rank of 6- and 12-month volatility-adjusted return among that day's
              MOM_UNIVERSE most-traded stocks
     breadth  share of liquid stocks above their 200-day EMA, the market regime gauge
+    sit_out  tradelab's hard stop: Nifty below its 200-day average, or under 30% of stocks above theirs
     ponytail: frames are recomputed on every iteration instead of held; ~2000 frames do not fit in 512MB.
     Still missing: stocks delisted before today (survivorship), which flatters every long strategy."""
 
@@ -34,6 +35,7 @@ class Frames(Mapping):
         # float32, filled in place and ranked in place: four of these matrices are all the host's memory allows
         raw = {k: np.full((len(idx), len(symbols)), np.nan, np.float32) for k in ("rs", "tv", "m6", "m12")}
         above, count = np.zeros(len(idx)), np.zeros(len(idx))
+        tally = {k: np.zeros(len(idx)) for k in ("a50", "n50", "a200", "n200", "highs", "lows")}  # market health
         self.symbols = []
         for s in symbols:
             p = prices[s]
@@ -50,6 +52,13 @@ class Frames(Mapping):
                 raw[k][pos, j] = np.where(liq, x.to_numpy(np.float32), np.nan)
             above[pos] += (d["close"] > d["ema200"]).to_numpy() & liq
             count[pos] += d["ret63"].notna().to_numpy() & liq
+            for k in (50, 200):
+                sma = d["close"].rolling(k).mean()
+                tally[f"a{k}"][pos] += (d["close"] > sma).to_numpy() & liq
+                tally[f"n{k}"][pos] += sma.notna().to_numpy() & liq
+            # a new 52-week high (low): beyond every high (low) of the 251 sessions before
+            tally["highs"][pos] += (d["high"] > d["high"].rolling(251, min_periods=200).max().shift(1)).to_numpy() & liq
+            tally["lows"][pos] += (d["low"] < d["low"].rolling(251, min_periods=200).min().shift(1)).to_numpy() & liq
             self.symbols.append(s)
         n = len(self.symbols)
         rs, mom = raw["rs"][:, :n], raw["m6"][:, :n]
@@ -66,6 +75,15 @@ class Frames(Mapping):
         self.mom_pos = pd.DataFrame(mom, index=idx, columns=self.symbols, copy=False)
         self.breadth = pd.Series(above / count.clip(min=1), index=idx)
         self.breadth_sma = self.breadth.rolling(20).mean()
+        self.idx = idx
+        trend = pd.Series(True, index=idx)
+        if nifty is not None and len(idx):
+            sma = nifty["close"].rolling(config.BASKET["sma"]).mean()
+            trend = ((nifty["close"] > sma) | sma.isna()).reindex(idx, method="ffill").fillna(True).astype(bool)
+        self.health = pd.DataFrame({"trend_on": trend, "above50": tally["a50"] / tally["n50"].clip(min=1),
+                                    "above200": tally["a200"] / tally["n200"].clip(min=1),
+                                    "highs": tally["highs"], "lows": tally["lows"]}, index=idx)
+        self.sit_out = ~self.health.trend_on | (self.health.above200 < config.SIT_OUT_ABOVE200)
 
     def __getitem__(self, s: str) -> pd.DataFrame:
         if s not in self.rs_rank.columns:
@@ -76,6 +94,7 @@ class Frames(Mapping):
         d["mom_pos"] = self.mom_pos[s].reindex(d.index)
         d["breadth"] = self.breadth.reindex(d.index)
         d["breadth_sma"] = self.breadth_sma.reindex(d.index)
+        d["sit_out"] = self.sit_out.reindex(d.index)
         return d
 
     def __iter__(self):
@@ -89,11 +108,28 @@ def build_frames(prices: Mapping[str, pd.DataFrame], symbols) -> Mapping[str, pd
     return Frames(prices, symbols)
 
 
+def market_mode(h) -> tuple[str, str]:
+    """tradelab's market mode from one day's health row; the first rule that applies wins."""
+    a200, a50 = round(h.above200 * 100), round(h.above50 * 100)
+    if not h.trend_on:
+        return "sit out", "the Nifty 50 is below its 200-day average"
+    if h.above200 < config.SIT_OUT_ABOVE200:
+        return "sit out", f"only {a200}% of stocks are above their 200-day average"
+    if h.above50 < config.TEST_SMALL_ABOVE50:
+        return "test small", f"only {a50}% of stocks are above their 50-day average"
+    if h.highs <= h.lows:
+        return "tired", f"{h.lows:.0f} new 52-week lows against {h.highs:.0f} new highs"
+    return "full", f"the Nifty trend is up, {a50}% of stocks are above their 50-day average and new highs lead new lows"
+
+
 def regime(frames: dict) -> dict:
     d = next(iter(frames.values()))
     b, b_sma = float(d["breadth"].iloc[-1]), float(d["breadth_sma"].iloc[-1])
     on = b > config.BREADTH_MIN and b > b_sma
+    health = getattr(frames, "health", None)
+    mode, why = market_mode(health.iloc[-1]) if health is not None and len(health) else (None, None)
     return {"risk_on": on, "breadth_pct": round(b * 100, 1), "breadth_20d_avg_pct": round(b_sma * 100, 1),
+            "mode": mode, "mode_why": why,
             "note": ("RISK-ON: most stocks are in uptrends and breadth is improving; trend strategies active."
                      if on else f"RISK-OFF: only {b:.0%} of stocks are above their 200-day average"
                      f"{' and breadth is falling' if b <= b_sma else ''}. Trend strategies stand aside.")}
@@ -179,8 +215,41 @@ def find_candidates(frames: dict, uni: pd.DataFrame, stats: dict, as_of) -> dict
     return out
 
 
+def health(f: dict) -> tuple[str, str]:
+    """Company health in three counted families (quality, growth, debt), tradelab's thresholds. Never a score.
+    weak = quality and growth both against, or at least half the families against. Weak blocks a recommendation.
+    ponytail: growth is Yahoo's latest quarter against the same quarter a year ago, not tradelab's four quarters
+    against the four before; switch when quarterly results are stored."""
+    def vote(x, good, bad, lower_is_better=False):
+        if x is None or pd.isna(x):
+            return None
+        if lower_is_better:
+            x, good, bad = -x, -good, -bad
+        return "for" if x >= good else "against" if x <= bad else "neutral"
+
+    def lean(votes):
+        votes = [v for v in votes if v]
+        f_, a = votes.count("for"), votes.count("against")
+        return None if not votes else "for" if f_ > a else "against" if a > f_ else "mixed"
+
+    lender = f.get("sector") == "Financial Services"  # debt is a lender's raw material: the debt test does not apply
+    fam = {"quality": lean([vote(f.get("roe"), *config.HEALTH["roe"])]),
+           "growth": lean([vote(f.get(k), *config.HEALTH["growth"]) for k in ("revenue_growth", "earnings_growth")]),
+           "debt": None if lender else lean([vote(f.get("debt_to_equity"), *config.HEALTH["debt_to_equity"], True)])}
+    known = {k: v for k, v in fam.items() if v}
+    note = ", ".join(f"{k} {v}" for k, v in known.items()) or "no numbers"
+    against = sum(v == "against" for v in known.values())
+    if len(known) < 2:
+        return "unknown", note
+    if (fam["quality"] == "against" and fam["growth"] == "against") or against * 2 >= len(known):
+        return "weak", note
+    strong = (fam["quality"] == "for" and fam["growth"] != "against" and fam["debt"] != "against"
+              and sum(v == "for" for v in known.values()) * 3 >= len(known) * 2)
+    return ("strong" if strong else "ok"), note
+
+
 def enrich(con, horizon: str, cands: list[dict]) -> list[dict]:
-    """Attach fundamentals and news. Long-term needs a profitable company."""
+    """Attach fundamentals, the health label and news. Long-term needs a profitable company."""
     kept = []
     for c in cands:
         f = data.fundamentals(con, c["symbol"])
@@ -188,6 +257,7 @@ def enrich(con, horizon: str, cands: list[dict]) -> list[dict]:
             continue  # loss-making or P/E unavailable
         c["fundamentals"] = {k: f.get(k) for k in ("pe", "roe", "debt_to_equity", "earnings_growth",
                                                     "revenue_growth", "market_cap", "sector")}
+        c["health"], c["health_note"] = health(f)
         news.fetch_symbol_news(con, c["symbol"], c["name"])
         c["news"] = [f"{n['published_at'][:10]} [{n['source']}] {n['title']}" for n in news.recent(con, c["symbol"])]
         kept.append(c)
@@ -218,7 +288,8 @@ def publish(con, horizon: str, cands: list[dict], assessed: dict, as_of: str, re
     for c in cands:
         a = assessed.get(c["symbol"])
         win, exp_r = score(c, a)
-        ok = (c["setup_proven"] and a is not None and a.verdict == "TAKE" and win >= config.MIN_WIN_PROB * 100
+        ok = (c["setup_proven"] and a is not None and a.verdict == "TAKE" and c.get("health") != "weak"
+              and win >= config.MIN_WIN_PROB * 100
               and (c["rr"] is None or c["rr"] >= config.MIN_RR[horizon]) and exp_r >= config.MIN_EXPECTED_R)
         rows.append((c, a, win, exp_r, ok))
     rows.sort(key=lambda x: (x[2], x[3]), reverse=True)
@@ -232,7 +303,8 @@ def publish(con, horizon: str, cands: list[dict], assessed: dict, as_of: str, re
                   "invalidation": a.invalidation if a else None, "data_as_of": as_of}
         _insert(con, "candidates", {**common, "rank": rank, "setup_proven": int(c["setup_proven"]),
                                     "win_prob": win, "expected_r": exp_r,
-                                    "ai_verdict": a.verdict if a else "NOT ASSESSED", "recommended": int(ok)})
+                                    "ai_verdict": a.verdict if a else "NOT ASSESSED", "recommended": int(ok),
+                                    "health": c.get("health")})
         if ok and c["symbol"] in held:
             repeats += 1  # already an open trade in the diary; a second entry would count the same bet twice
         elif ok:
@@ -246,7 +318,8 @@ def publish(con, horizon: str, cands: list[dict], assessed: dict, as_of: str, re
     elif n == 0:
         proven = any(c["setup_proven"] for c in cands)
         no_trade(con, horizon, f"{len(cands)} stocks matched a pattern, but none cleared the quality bar "
-                 f"(proven strategy, AI verdict TAKE, win probability >= {config.MIN_WIN_PROB:.0%}, positive expected return)."
+                 f"(proven strategy, AI verdict TAKE, company health not weak, win probability >= "
+                 f"{config.MIN_WIN_PROB:.0%}, positive expected return)."
                  if proven else f"{len(cands)} stocks matched a pattern, but only unproven strategies fired. "
                  f"{regime_note} See the ranked list.", as_of)
     return n
@@ -296,6 +369,11 @@ def run(con, prices: dict | None = None) -> dict:
         reg = overview["regime"]
         n = publish(con, h, top + watch, assessed, as_of_s, "" if reg["risk_on"] else reg["note"])
         summary[h] = f"{len(top) + len(watch)} ranked, {len(top)} sent to AI, {n} recommended"
+    try:  # the basket is a separate page: a fault in it must not stop the daily calls
+        summary["basket"] = basket.refresh(con, frames)
+    except Exception as e:
+        log.exception("basket refresh failed")
+        summary["basket"] = f"failed: {e}"
     return summary
 
 

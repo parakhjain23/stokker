@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from stockkk import config, db, diary  # noqa: E402
+from stockkk import config, db, diary, setups  # noqa: E402
 
 st.set_page_config(page_title="Stockkk Research", page_icon="📈", layout="wide")
 LABEL = {"intraday": "Intraday plan", "swing": "Swing", "longterm": "Long-term"}
@@ -66,8 +66,10 @@ def regime_banner():
     reg = json.loads(raw).get("regime")
     if not reg:
         return
+    mode = f" **Market mode: {reg['mode']}** ({reg['mode_why']})." if reg.get("mode") else ""
     (st.success if reg["risk_on"] else st.warning)(
-        f"**Market regime:** {reg['note']} Breadth {reg['breadth_pct']:.0f}% (20-day average {reg['breadth_20d_avg_pct']:.0f}%).")
+        f"**Market regime:** {reg['note']} Breadth {reg['breadth_pct']:.0f}% (20-day average "
+        f"{reg['breadth_20d_avg_pct']:.0f}%).{mode}")
 
 
 def cards(df):
@@ -102,6 +104,7 @@ def ranked_table(where: str, params: tuple, limit: int | None = None):
            "entry AS Entry, stop AS \"Stop-loss\", target AS Target, win_prob AS \"Chance to win\", "
            "expected_r * 100 AS \"Profit per ₹100 risked\", setup AS Strategy, exit_note AS Exit, "
            "CASE setup_proven WHEN 1 THEN 'yes' ELSE 'no' END AS \"Proven\", ai_verdict AS \"AI verdict\", "
+           "health AS \"Company health\", "
            "CASE recommended WHEN 1 THEN '✅' ELSE '' END AS Recommended, reasoning AS \"AI reason\" "
            f"FROM candidates WHERE {where}" + ("" if show_all else f" AND win_prob >= {config.MIN_WIN_PROB * 100}")
            + " ORDER BY win_prob DESC, expected_r DESC")
@@ -117,7 +120,9 @@ def ranked_table(where: str, params: tuple, limit: int | None = None):
                                 PER100: st.column_config.Column(help=PER100_HELP),
                                 "AI reason": st.column_config.TextColumn(width="large")})
     st.caption("Rank 1 = highest chance to win (past results + AI check). Only rows marked Recommended pass every test: "
-               "a proven strategy, AI says TAKE, a high enough chance to win, and a positive profit per ₹100 risked. "
+               "a proven strategy, AI says TAKE, company health not weak, a high enough chance to win, and a positive "
+               "profit per ₹100 risked. Company health counts three things (return on equity, growth, debt); "
+               "it is checked only for matches of proven strategies. "
                "Strategies ending in -old-str1 are the original patterns, kept for watching.")
 
 
@@ -328,6 +333,8 @@ def diary_page():
                   (band, "Chance to win when suggested")]
         if "ai_verdict" in done:
             groups.append((done.ai_verdict, "AI verdict"))
+        if "health" in done and done.health.notna().any():
+            groups.append((done.health.fillna("not checked"), "Company health"))
         for col, label in groups:
             g = done.groupby(col.rename(label)).agg(
                 **{"Closed trades": ("id", "count"), "Accuracy": ("pnl_pct", lambda x: (x > 0).mean() * 100),
@@ -356,6 +363,80 @@ def diary_page():
     st.download_button("Download diary (CSV)", t.to_csv(index=False), "trade_diary.csv", "text/csv")
 
 
+def basket_page():
+    st.header("Monthly basket (paper)")
+    raw, at = meta("basket")
+    if not raw:
+        st.write("Not computed yet. It is built by the evening run.")
+        return
+    b = json.loads(raw)
+    rs = lambda v: f"₹{v:,.0f}"  # noqa: E731
+    st.caption(f"{b['rule']} Prices as of {b['as_of']} · computed {ist(at)}")
+    (st.success if b["trend_up"] else st.warning)(
+        f"**Trend {'up: at a month-end the basket buys stocks' if b['trend_up'] else 'down: at a month-end the basket moves to cash'}.** "
+        f"{b['trend_note']}.")
+    p, h = b["paper"], b["history"]
+    c = st.columns(4)
+    c[0].metric("Paper basket worth", rs(p["value"]), delta=f"{(p['value'] / b['capital'] - 1) * 100:+.2f}%",
+                help=f"Started with a pretend {rs(b['capital'])} on {b['start']}. After charges.")
+    c[1].metric("In cash", rs(p["cash"]))
+    c[2].metric("Stocks held", len(p["holdings"]))
+    c[3].metric("Trades so far", len(p["trades"]))
+    if not p["holdings"]:
+        st.info(f"The paper basket started on {b['start']} and acts only on a month's last trading day. "
+                "It buys at the first open after that day, if the trend is up.")
+    if b["orders"]:
+        o = b["orders"]
+        st.subheader("Orders for the next open (today is the month's last session)")
+        st.write(f"**Buy:** {', '.join(o['buy']) or 'nothing'}  \n**Sell:** {', '.join(o['sell']) or 'nothing'}  \n"
+                 f"**Keep:** {', '.join(o['keep']) or 'nothing'}")
+    pct = {"Profit / loss %": "{:+.2f}%"}
+    if p["holdings"]:
+        st.subheader("Held now")
+        t = pd.DataFrame(p["holdings"]).rename(columns={
+            "symbol": "Symbol", "qty": "Shares", "bought": "Bought on", "price": "Buy price", "last": "Price now",
+            "value": "Worth", "pnl_pct": "Profit / loss %"})
+        st.dataframe(color(t, ["Profit / loss %"], {"Buy price": MONEY, "Price now": MONEY, "Worth": "₹{:,.0f}", **pct}),
+                     hide_index=True, use_container_width=True)
+    if p["trades"]:
+        with st.expander(f"Paper trades ({len(p['trades'])})"):
+            t = pd.DataFrame(p["trades"][::-1]).rename(columns={
+                "date": "Date", "symbol": "Symbol", "side": "Side", "qty": "Shares", "price": "Price",
+                "charges": "Charges", "pnl_pct": "Profit / loss %"})
+            st.dataframe(color(t, ["Profit / loss %"], {"Price": MONEY, "Charges": MONEY, **pct}),
+                         hide_index=True, use_container_width=True)
+    st.subheader("If the month ended today")
+    st.caption(f"The {b['universe']} most traded shares → {b['pool']} with the best 12-month rise → sorted by how "
+               "steadily they rose. Steadiness: share of down days minus share of up days; lower is steadier.")
+    t = pd.DataFrame(b["ranking"]).rename(columns={
+        "rank": "Rank", "symbol": "Symbol", "ret_12_1_pct": "12-month rise % (skipping last month)",
+        "smoothness": "Steadiness", "traded_cr": "Traded a day (₹ crore)", "in_basket": "In basket"})
+    if len(t):
+        t["In basket"] = t["In basket"].map({True: "yes", False: ""})
+        st.dataframe(color(t, [], {"Steadiness": "{:+.3f}"}), hide_index=True, use_container_width=True)
+    if h:
+        st.subheader(f"The same rule on past prices, {h['from']} to {h['to']}")
+        c = st.columns(4)
+        c[0].metric("Growth a year", f"{h['growth_pct']:+.1f}%", delta=f"Nifty 50 {h.get('nifty_growth_pct', 0):+.1f}%",
+                    delta_color="off")
+        c[1].metric("Worst fall", f"{h['worst_fall_pct']:.1f}%", delta=f"Nifty 50 {h.get('nifty_worst_fall_pct', 0):.1f}%",
+                    delta_color="off")
+        c[2].metric("Months in cash", f"{h['months_in_cash']} of {h['months']}")
+        c[3].metric("Charges paid", rs(h["charges"]), help=f"On {h['trades']:,} orders, from {rs(b['capital'])}")
+        if h.get("curve"):
+            st.line_chart(pd.DataFrame(h["curve"]).set_index("month").rename(
+                columns={"basket": "Basket (₹)", "nifty": "Same money in Nifty 50 (₹)"}))
+        if h.get("yearly"):
+            y = pd.DataFrame(h["yearly"]).rename(columns={"year": "Year", "basket_pct": "Basket %", "nifty_pct": "Nifty 50 %"})
+            y["Year"] = y["Year"].astype(str)
+            st.dataframe(color(y, ["Basket %", "Nifty 50 %"], {"Basket %": "{:+.1f}%", "Nifty 50 %": "{:+.1f}%"}),
+                         hide_index=True, use_container_width=True)
+        st.warning("This is a test on past prices, not a promise. It is kinder than real life: the price history has "
+                   "only companies that still trade today, the Nifty line leaves out dividends, and no tax is taken. "
+                   "The rule has no stop-loss on single stocks; its protection is 30 stocks, the monthly check and "
+                   "the move to cash when the Nifty trend turns down.")
+
+
 def strategies():
     st.header("Strategies")
     st.subheader("Strategies: tested on 8 years of past prices (last 2 years kept unseen), and live results")
@@ -373,6 +454,8 @@ def strategies():
     st.caption("A strategy is active only if it is profitable net of costs both in the first 6 years and in the last "
                "2 years (which it was not tuned on), and it is switched off if live results fall short. "
                "Trend strategies also stand aside when most stocks are falling. "
+               f"Costs are real Indian charges and slippage for a ₹{config.PAPER_PER_TRADE:,} trade: "
+               f"{setups.COST:.2%} to buy and sell delivery, {setups.COST_INTRADAY:.2%} intraday. "
                "Profit per ₹100 risked: if the stop-loss would cost you ₹100, this is what the strategy made on average.")
 
 
@@ -431,6 +514,7 @@ pg = st.navigation([
     st.Page(horizon_page("longterm"), title="Long-term", icon="🌱", url_path="longterm"),
     st.Page(overview, title="Market overview", icon="🌍"),
     st.Page(news_page, title="News", icon="📰"),
+    st.Page(basket_page, title="Monthly basket", icon="🧺", url_path="basket"),
     st.Page(diary_page, title="Trade diary", icon="📒"),
     st.Page(strategies, title="Strategies", icon="🏁"),
     st.Page(system_status, title="Background jobs", icon="⚙️"),

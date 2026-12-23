@@ -54,6 +54,8 @@ Market context: {market}
 
 Each candidate already has entry, stop, target and a backtested win probability from a coded setup.
 "setup_proven" is false when that setup has no proven edge in the backtest: be extra sceptical.
+"health" is a counted label from the company's numbers (strong, ok, weak, unknown); a weak company is never recommended.
+The market context's "mode" is one of full, tired, test small, sit out: be stricter the further it is from full.
 Assess EVERY candidate, one entry per symbol:
 - verdict: "TAKE" only for a strong, clean setup you would act on; otherwise "SKIP".
 - confidence_adj: integer from -{max_adj} to {max_adj}, your adjustment to the backtested win probability

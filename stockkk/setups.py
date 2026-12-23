@@ -15,10 +15,14 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from stockkk import config, db
+from stockkk import config, costs, db
 
 LIMIT_MARGIN = 0.003  # a resting limit order fills only if price trades 0.3% through it
 FAR = None            # no fixed target: exit by rule or time
+# Buy + sell charges and slippage for one diary-sized trade, as a fraction of the money put in (stockkk/costs.py).
+# A small trade pays more: the fixed DP charge and brokerage are a bigger share of it.
+COST = costs.round_trip(config.PAPER_PER_TRADE, config.MIN_TRADED_VALUE)
+COST_INTRADAY = costs.round_trip(config.PAPER_PER_TRADE, config.MIN_TRADED_VALUE, costs.INTRADAY)
 
 
 @dataclass(frozen=True)
@@ -30,7 +34,7 @@ class Setup:
     levels: Callable[[pd.Series], dict]           # bar -> direction, entry, stop, target, hold_days, trigger
     exit_rule: Callable[[pd.DataFrame], pd.Series] | None = None  # bool per bar: exit at that close
     exit_note: str = ""                           # shown with the recommendation
-    cost_pct: float = 0.002                       # round-trip cost as a fraction of entry
+    cost_pct: float = COST                        # round-trip cost as a fraction of entry
     generation: str = "v2"
 
 
@@ -63,6 +67,12 @@ SETUPS = [
           lambda d: (d.mom_pos <= config.MOM_TOP) & risk_on(d),
           lambda r: _trade("BUY", r.close, r.close - 3 * r.atr, FAR, 21),
           exit_note="Time exit: sell at the close of the 21st trading day (or at the stop)."),
+    Setup("momentum_top20_soft", "swing",
+          "The same top 20 on the days the strict switch is off but the market is not in 'sit out' (Nifty above its "
+          "200-day average and at least 30% of stocks above theirs). Tests tradelab's softer market switch.",
+          lambda d: (d.mom_pos <= config.MOM_TOP) & ~risk_on(d) & ~d.sit_out,
+          lambda r: _trade("BUY", r.close, r.close - 3 * r.atr, FAR, 21),
+          exit_note="Time exit: sell at the close of the 21st trading day (or at the stop)."),
     Setup("rs_leader_swing", "swing",
           "Top 10% 3-month strength vs Nifty, above 50 EMA, RSI < 70, market breadth > 40% and rising. "
           "Hold about 4 weeks, stop 3 ATR.",
@@ -91,7 +101,7 @@ SETUPS = [
           "exit at the close. Cannot be proven with daily data; shown for watching only.",
           lambda d: (d.rs_rank > 0.9) & (d.rsi2 < 30),
           lambda r: _trade("BUY", r.close - 0.5 * r.atr, r.close - 1.5 * r.atr, 1.0, 1, True),
-          exit_note="Square off at the close of the session.", cost_pct=0.0005),
+          exit_note="Square off at the close of the session.", cost_pct=COST_INTRADAY),
     # ---- old-str1: original patterns, kept for watching ----
     Setup("volume_breakout-old-str1", "swing",
           "Close above 20-day high on 1.5x average volume, above 50 EMA",
@@ -114,7 +124,7 @@ SETUPS = [
     Setup("nr7_breakout-old-str1", "intraday",
           "Narrowest range of 7 days: trade the break of today's range next session, with the 50 EMA trend",
           lambda d: d.nr7 & d.ema50.notna() & (d.volume > 0.5 * d.vol20),
-          _nr7_levels, cost_pct=0.0005, generation="old-str1"),
+          _nr7_levels, cost_pct=COST_INTRADAY, generation="old-str1"),
     Setup("high52_momentum-old-str1", "longterm",
           "Within 2% of 52-week high, 50 EMA above 200 EMA, fixed 2:1 target",
           lambda d: (d.close >= 0.98 * d.high52) & (d.ema50 > d.ema200),

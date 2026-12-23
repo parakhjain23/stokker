@@ -47,6 +47,14 @@ def _watchdog():  # a thread cannot be killed; exit so the platform restarts the
                 os._exit(1)
 
 
+try:  # one-off, asked for on 2026-12-23; does nothing on later starts. A failure must not stop the app.
+    _con = worker.db.connect()
+    if worker.db.fresh_start(_con, "2026-12-23"):
+        logging.info("fresh start: diary, news and job log emptied; backup kept next to the database")
+    _con.close()
+except Exception:
+    logging.exception("fresh start failed")
+
 threading.Thread(target=_runner, daemon=True).start()
 threading.Thread(target=_watchdog, daemon=True).start()
 
