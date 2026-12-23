@@ -61,3 +61,27 @@ def test_partial_bar_dropped_before_close():
     after = datetime(today.year, today.month, today.day, 16, 30, tzinfo=data.IST)
     assert len(data.drop_partial_bar(df, before)) == 1
     assert len(data.drop_partial_bar(df, after)) == 2
+
+
+def test_split_refetches_full_history(monkeypatch):
+    """After a 1:2 split the source halves all past prices. The stored rows must follow, not sit at the old scale."""
+    con = db.connect(":memory:")
+    full = _df([100.0] * 40)
+    data.store(con, "FOO", full, "test")
+    halved = (full / 2).assign(volume=1000)
+    asked = []
+
+    def download(tickers, period):
+        if tickers != ["^NSEI"]:
+            asked.append(period)
+        df = halved if period == "8y" else halved.tail(20)
+        return pd.concat({"FOO.NS": df.rename(columns=str.title), "^NSEI": df.rename(columns=str.title)}, axis=1)
+    monkeypatch.setattr(data, "_download", download)
+    monkeypatch.setattr(data, "drop_partial_bar", lambda df: df)
+    data.fetch_prices(con, ["FOO"], "1mo")
+    assert asked.count("8y") == 1
+    assert {r[0] for r in con.execute("SELECT close FROM prices WHERE symbol='FOO'")} == {50.0}
+    seen_on, ratio = con.execute("SELECT seen_on, ratio FROM splits").fetchone()
+    assert ratio == 0.5 and seen_on == str(full.index[-1])
+    data.fetch_prices(con, ["FOO"], "1mo")  # already in step: nothing more to do
+    assert asked.count("8y") == 1

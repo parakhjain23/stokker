@@ -44,3 +44,12 @@ def test_repeat_suggestions_count_once():
         dict(id=6, symbol="B", horizon="swing", data_as_of="2026-11-03", closed_on=None),
     ])
     assert list(diary.drop_repeats(r).id) == [1, 3, 4, 6]
+
+
+def test_levels_follow_a_split():
+    recs = pd.DataFrame({"symbol": ["A", "A", "B"], "data_as_of": ["2026-01-05", "2026-01-05", "2026-01-05"],
+                         "closed_on": [None, "2026-01-08", None], "entry": [100.0] * 3, "stop": [90.0] * 3,
+                         "target": [None, 120.0, 120.0]})
+    splits = pd.DataFrame({"symbol": ["A"], "seen_on": ["2026-01-12"], "ratio": [0.5]})
+    out = diary.rescale(recs, splits)
+    assert out.entry.tolist() == [50, 100, 100] and out.stop.tolist() == [45, 90, 90]  # open A only

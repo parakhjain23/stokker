@@ -132,12 +132,27 @@ def set_status(con, symbol: str, ok: bool, reason: str | None) -> None:
     con.execute("INSERT OR REPLACE INTO data_status VALUES (?,?,?,?)", (symbol, int(ok), reason, db.now()))
 
 
+def rescaled(con, symbol: str, df: pd.DataFrame) -> float | None:
+    """new price / old price if the source has rewritten this stock's past prices since we stored them
+    (it does after every split or bonus), else None. Compares the oldest days both sides have."""
+    old = con.execute("SELECT date, close FROM prices WHERE symbol=? AND date>=? ORDER BY date LIMIT 3",
+                      (symbol, str(df.index[0]))).fetchall()
+    have = {str(d): c for d, c in df["close"].items()}
+    ratios = sorted(have[d] / c for d, c in old if d in have and c)
+    if not ratios:
+        return None
+    ratio = ratios[len(ratios) // 2]
+    return ratio if abs(ratio - 1) > 0.02 else None
+
+
 def fetch_prices(con, symbols: list[str], period: str, use_fallback: bool = True) -> dict:
-    """Fetch and store daily bars. Returns {'ok': n, 'failed': [symbols]}."""
+    """Fetch and store daily bars. Returns {'ok': n, 'failed': [symbols]}.
+    A stock whose stored history no longer matches (split or bonus) gets its full history fetched again;
+    otherwise the old rows would sit at the old price scale and look like a crash."""
     raw_idx = _download(["^NSEI"], period)
     idx = _normalize_yf(raw_idx["^NSEI"] if not raw_idx.empty else raw_idx)
     index_ret = pd.Series(idx["close"].pct_change().values, index=idx.index) if not idx.empty else None
-    ok, failed = 0, []
+    ok, failed, resplit = 0, [], []
     for i in range(0, len(symbols), 25):  # small chunks keep the fetch flat at ~150MB
         chunk = symbols[i:i + 25]
         raw = _download([yahoo(s) for s in chunk], period)
@@ -158,12 +173,19 @@ def fetch_prices(con, symbols: list[str], period: str, use_fallback: bool = True
                 failed.append(s)
                 set_status(con, s, False, reason or "no data")
                 continue
+            if period != config.BACKTEST_PERIOD and (ratio := rescaled(con, s, df)):
+                resplit.append(s)
+                if period == config.DAILY_PERIOD:  # seen the day it happened: open calls made earlier get rescaled
+                    con.execute("INSERT INTO splits VALUES (?,?,?)", (s, str(df.index[-1]), ratio))
             store(con, s, df, source)
             set_status(con, s, True, reason)
             ok += 1
         con.commit()
         del raw
         gc.collect()
+    if resplit:
+        log.info("price scale changed (split or bonus), refetching full history: %s", resplit)
+        fetch_prices(con, resplit, config.BACKTEST_PERIOD, use_fallback)
     return {"ok": ok, "failed": failed}
 
 

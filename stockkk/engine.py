@@ -12,16 +12,16 @@ from stockkk import ai, config, data, db, indicators, news, setups
 log = logging.getLogger(__name__)
 
 
-def liquid(d: pd.DataFrame) -> bool:
-    return len(d) >= 60 and (d["close"] * d["volume"]).tail(20).mean() >= config.MIN_TRADED_VALUE
-
-
 class Frames(Mapping):
-    """symbol -> indicator frame for liquid stocks, built on access, plus two cross-sectional columns
-    every setup can use: rs_rank (percentile of 3-month return vs Nifty across the universe) and breadth
-    (share of stocks above their 200-day EMA, the market regime gauge).
-    ponytail: frames are recomputed on every iteration instead of held; ~1500 frames do not fit in 256MB.
-    Liquidity is judged on today's volume, also for the backtest; fine for a screen, not for research."""
+    """symbol -> indicator frame, built on access, plus the cross-sectional columns every setup can use:
+    liquid   traded over MIN_TRADED_VALUE a day on THAT day (20-day average), so the backtest only takes
+             trades that could have been found at the time
+    rs_rank  percentile of 3-month return vs Nifty among that day's liquid stocks
+    mom_pos  1 = strongest: rank of 6- and 12-month volatility-adjusted return among that day's
+             MOM_UNIVERSE most-traded stocks
+    breadth  share of liquid stocks above their 200-day EMA, the market regime gauge
+    ponytail: frames are recomputed on every iteration instead of held; ~2000 frames do not fit in 512MB.
+    Still missing: stocks delisted before today (survivorship), which flatters every long strategy."""
 
     def __init__(self, prices: Mapping[str, pd.DataFrame], symbols):
         self.prices = prices
@@ -31,28 +31,49 @@ class Frames(Mapping):
         idx = pd.DatetimeIndex([])
         for s in symbols:
             idx = idx.union(prices[s].index)
-        rs, above, self.symbols = [], [], []
+        # float32, filled in place and ranked in place: four of these matrices are all the host's memory allows
+        raw = {k: np.full((len(idx), len(symbols)), np.nan, np.float32) for k in ("rs", "tv", "m6", "m12")}
+        above, count = np.zeros(len(idx)), np.zeros(len(idx))
+        self.symbols = []
         for s in symbols:
             p = prices[s]
-            if not liquid(p):
+            if len(p) < 60:
                 continue
             d = indicators.add_all(p)
-            r = d["ret63"] - (nret.reindex(d.index) if nret is not None else 0)
-            rs.append(r.reindex(idx).to_numpy(np.float32))
-            above.append((d["close"] > d["ema200"]).reindex(idx, fill_value=False).to_numpy(bool))
+            liq = (d["tv20"] >= config.MIN_TRADED_VALUE).to_numpy()
+            if not liq.any():
+                continue  # never liquid: no setup can fire on it
+            j, pos = len(self.symbols), idx.get_indexer(d.index)
+            # ffill: the index feed sometimes misses a session the stocks have; one such day must not blank the ranks
+            for k, x in (("rs", d["ret63"] - (nret.reindex(d.index, method="ffill") if nret is not None else 0)),
+                         ("tv", d["tv20"]), ("m6", d["mom6v"]), ("m12", d["mom12v"])):
+                raw[k][pos, j] = np.where(liq, x.to_numpy(np.float32), np.nan)
+            above[pos] += (d["close"] > d["ema200"]).to_numpy() & liq
+            count[pos] += d["ret63"].notna().to_numpy() & liq
             self.symbols.append(s)
-        rs = pd.DataFrame(np.column_stack(rs) if rs else np.empty((len(idx), 0), np.float32), index=idx, columns=self.symbols)
-        self.rs_rank = pd.concat([rs.iloc[i:i + 200].rank(axis=1, pct=True).astype(np.float32)
-                                  for i in range(0, len(rs), 200)]) if len(rs) else rs  # chunked: rank works in float64
-        n = rs.notna().sum(axis=1).clip(lower=1)
-        self.breadth = pd.Series(np.column_stack(above).sum(axis=1) if above else 0, index=idx) / n
+        n = len(self.symbols)
+        rs, mom = raw["rs"][:, :n], raw["m6"][:, :n]
+        for i in range(0, len(idx), 200):  # chunks: pandas ranks in float64
+            rows = slice(i, i + 200)
+            rs[rows] = pd.DataFrame(rs[rows]).rank(axis=1, pct=True)
+            top = pd.DataFrame(raw["tv"][rows, :n]).rank(axis=1, ascending=False) <= config.MOM_UNIVERSE
+            z = 0
+            for k in ("m6", "m12"):  # z-score each measure across the day's universe, capped at 3, then add
+                m = pd.DataFrame(raw[k][rows, :n]).where(top)
+                z = z + m.sub(m.mean(axis=1), axis=0).div(m.std(axis=1), axis=0).clip(-3, 3)
+            mom[rows] = z.rank(axis=1, ascending=False)
+        self.rs_rank = pd.DataFrame(rs, index=idx, columns=self.symbols, copy=False)
+        self.mom_pos = pd.DataFrame(mom, index=idx, columns=self.symbols, copy=False)
+        self.breadth = pd.Series(above / count.clip(min=1), index=idx)
         self.breadth_sma = self.breadth.rolling(20).mean()
 
     def __getitem__(self, s: str) -> pd.DataFrame:
         if s not in self.rs_rank.columns:
             raise KeyError(s)
         d = indicators.add_all(self.prices[s])
+        d["liquid"] = d["tv20"] >= config.MIN_TRADED_VALUE
         d["rs_rank"] = self.rs_rank[s].reindex(d.index)
+        d["mom_pos"] = self.mom_pos[s].reindex(d.index)
         d["breadth"] = self.breadth.reindex(d.index)
         d["breadth_sma"] = self.breadth_sma.reindex(d.index)
         return d
@@ -111,8 +132,10 @@ def market_overview(prices: dict, frames: dict, uni: pd.DataFrame) -> dict:
 
 
 def _win_stats(st: dict) -> tuple[float, float]:
-    """Backtest win probability and expectancy, blended with live results once there are enough."""
-    p, r = st["hit_rate"], st["avg_r"]
+    """Backtest win probability and expectancy, blended with live results once there are enough.
+    The weaker of the full 8 years and the last 2: the early years include a bull run that may not repeat."""
+    p = min(st["hit_rate"], st.get("oos_hit_rate") or st["hit_rate"])
+    r = min(st["avg_r"], st["avg_r"] if st.get("oos_avg_r") is None else st["oos_avg_r"])
     if (st.get("live_trades") or 0) >= config.BLEND_AFTER:
         p, r = (p + st["live_hit_rate"]) / 2, (r + st["live_avg_r"]) / 2
     return p, r
@@ -121,36 +144,38 @@ def _win_stats(st: dict) -> tuple[float, float]:
 def find_candidates(frames: dict, uni: pd.DataFrame, stats: dict, as_of) -> dict[str, list[dict]]:
     """Every stock matching any backtested setup on the latest bar. Stale symbols are excluded (AE1)."""
     info = uni.drop_duplicates("symbol").set_index("symbol")
-    sector_ret = {}
-    for s, d in frames.items():
-        if s in info.index:
-            sector_ret.setdefault(info.at[s, "industry"], []).append(d["ret20"].iloc[-1])
-    sector_ret = {k: pd.Series(v).median() for k, v in sector_ret.items()}
-    out = {h: [] for h in config.HORIZONS}
-    for setup in setups.SETUPS:
-        st = stats.get(setup.name)
-        if not st or st["hit_rate"] is None:
+    live = [(s, st, *_win_stats(st)) for s in setups.SETUPS
+            if (st := stats.get(s.name)) and st["hit_rate"] is not None]
+    sector_ret, found = {}, []
+    for sym, d in frames.items():  # one pass: building a frame costs far more than checking a setup on it
+        if sym not in info.index:
             continue
-        p, r = _win_stats(st)
-        for sym, d in frames.items():
-            if sym not in info.index or d.index[-1] != as_of or not bool(setup.signal(d).iloc[-1]):
+        industry = info.at[sym, "industry"]
+        sector_ret.setdefault(industry, []).append(d["ret20"].iloc[-1])
+        if d.index[-1] != as_of:
+            continue
+        row = d.iloc[-1]
+        for setup, st, p, r in live:
+            if not bool(setups.signals(setup, d).iloc[-1]):
                 continue
-            row = d.iloc[-1]
             lv = setup.levels(row)
             if not setups.valid_levels(lv):
                 continue
             rr = None if lv["target"] is None else round(abs(lv["target"] - lv["entry"]) / abs(lv["entry"] - lv["stop"]), 2)
-            out[setup.horizon].append({
-                "symbol": sym, "name": info.at[sym, "name"], "industry": info.at[sym, "industry"],
+            found.append({
+                "symbol": sym, "name": info.at[sym, "name"], "industry": industry,
                 "setup": setup.name, "setup_rule": setup.description, "setup_proven": bool(st["enabled"]),
                 "generation": setup.generation, "exit_note": setup.exit_note or "Fixed target and stop.",
                 **lv, "rr": rr,
                 "entry_type": "stop order: only if price trades through entry next session" if lv["trigger"]
-                              else "near last close",
+                              else "market order at the next open",
                 "backtest_win_prob": round(p, 3), "backtest_avg_r": round(r, 3), "backtest_trades": st["trades"],
-                "indicators": indicators.snapshot(row),
-                "sector_ret20_pct": round(sector_ret.get(info.at[sym, "industry"], float("nan")) * 100, 2),
+                "indicators": indicators.snapshot(row), "horizon": setup.horizon,
             })
+    out = {h: [] for h in config.HORIZONS}
+    for c in found:
+        c["sector_ret20_pct"] = round(pd.Series(sector_ret[c["industry"]]).median() * 100, 2)
+        out[c.pop("horizon")].append(c)
     return out
 
 
@@ -253,21 +278,24 @@ def run(con, prices: dict | None = None) -> dict:
                      ("" if reg["risk_on"] else f" {reg['note']}"), as_of_s)
             summary[h] = "NO TRADE (no matches)"
             continue
-        top = enrich(con, h, cands[h])
-        if not top:
+        # Only matches of proven strategies can become calls, so only they cost news, fundamentals and AI calls.
+        # The rest are still ranked and followed in the diary, marked NOT ASSESSED.
+        watch = [c for c in cands[h] if not c["setup_proven"]]
+        top = enrich(con, h, [c for c in cands[h] if c["setup_proven"]])
+        if not top and not watch:
             no_trade(con, h, "No candidate passed the fundamental filter.", as_of_s)
             summary[h] = "NO TRADE"
             continue
         try:
-            assessed = ai.assess(h, top, market)
+            assessed = ai.assess(h, top, market) if top else {}
         except ai.AIUnavailable as e:
             db.set_meta(con, f"ai_status_{h}", f"AI unavailable: {e}")
             summary[h] = "AI unavailable"
             continue  # nothing stored; next run retries
         db.set_meta(con, f"ai_status_{h}", "ok")
         reg = overview["regime"]
-        n = publish(con, h, top, assessed, as_of_s, "" if reg["risk_on"] else reg["note"])
-        summary[h] = f"{len(top)} ranked, {n} recommended"
+        n = publish(con, h, top + watch, assessed, as_of_s, "" if reg["risk_on"] else reg["note"])
+        summary[h] = f"{len(top) + len(watch)} ranked, {len(top)} sent to AI, {n} recommended"
     return summary
 
 

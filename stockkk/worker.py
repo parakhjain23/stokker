@@ -47,21 +47,24 @@ def job_eod(con):
     new = [s for s in syms if counts.get(s, 0) < 200]   # new stocks need full history for the backtest
     old = [s for s in syms if counts.get(s, 0) >= 200]
     fetched = {"ok": 0, "failed": []}
-    for group, period in ((new, config.BACKTEST_PERIOD), (old, "1mo")):
+    # One-off: a 6-month look-back finds the splits and bonuses that happened before split handling existed.
+    resync = not db.get_meta(con, "history_resynced")[0]
+    for group, period in ((new, config.BACKTEST_PERIOD), (old, "6mo" if resync else config.DAILY_PERIOD)):
         if group:
             r = data.fetch_prices(con, group, period)
             fetched["ok"] += r["ok"]
             fetched["failed"] += r["failed"]
-    idx_period = "1mo" if counts.get("^NSEI", 0) >= 200 else config.BACKTEST_PERIOD
+    idx_period = config.DAILY_PERIOD if counts.get("^NSEI", 0) >= 200 else config.BACKTEST_PERIOD
     data.fetch_prices(con, list(config.INDICES), idx_period, use_fallback=False)
-    if new:
-        _backtest(con)  # new stocks change the backtest sample
+    known = {r[0] for r in con.execute("SELECT setup FROM setup_stats")}
+    if resync:
+        db.set_meta(con, "history_resynced", db.now())
+    if new or resync or any(s.name not in known for s in setups.SETUPS):
+        _backtest(con)  # new stocks, repaired history or a new strategy change the backtest
     news.fetch_market_news(con)
     prices = data.load_prices(con)
     graded = setups.grade_open(con, prices)
     setups.update_live_stats(con)
-    if not new and not con.execute("SELECT 1 FROM setup_stats").fetchone():
-        _backtest(con)
     summary = engine.run(con, prices)
     engine.refresh_brief(con)
     return {"prices_ok": fetched["ok"], "failed": len(fetched["failed"]), "graded": graded, **summary}
@@ -69,7 +72,7 @@ def job_eod(con):
 
 @_job("premarket")
 def job_premarket(con):
-    data.fetch_prices(con, list(config.INDICES), "1mo", use_fallback=False)
+    data.fetch_prices(con, list(config.INDICES), config.DAILY_PERIOD, use_fallback=False)
     n = news.fetch_market_news(con)
     engine.refresh_brief(con)
     return f"{n} new headlines"

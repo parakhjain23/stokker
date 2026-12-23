@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS candidates (
   setup TEXT, setup_proven INTEGER, win_prob REAL, expected_r REAL, ai_verdict TEXT, reasoning TEXT,
   invalidation TEXT, exit_note TEXT, recommended INTEGER);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS splits (symbol TEXT, seen_on TEXT, ratio REAL);  -- new price / old price
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, job TEXT, started_at TEXT, ok INTEGER, message TEXT);
 
 CREATE TRIGGER IF NOT EXISTS recs_immutable

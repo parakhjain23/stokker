@@ -18,6 +18,15 @@ def drop_repeats(recs: pd.DataFrame) -> pd.DataFrame:
     return recs.loc[recs.index.isin(keep)]
 
 
+def rescale(recs: pd.DataFrame, splits: pd.DataFrame) -> pd.DataFrame:
+    """Show levels set before a split or bonus at today's price scale (trades closed before it stay as they were)."""
+    out = recs.copy()
+    for s in splits.itertuples():
+        m = (out.symbol == s.symbol) & (out.data_as_of < s.seen_on) & (out.closed_on.fillna("9999") >= s.seen_on)
+        out.loc[m, ["entry", "stop", "target"]] *= s.ratio
+    return out
+
+
 def build(recs: pd.DataFrame, prices: pd.DataFrame, nifty: pd.DataFrame | None = None) -> pd.DataFrame:
     """recs: recommendations rows (no NO_TRADE). prices: symbol, date, close for those symbols.
     nifty: date, close of the Nifty 50; adds nifty_pct / nifty_rs (same money in the index over the same

@@ -5,6 +5,7 @@ so backtest stats and live results are measured the same way, net of costs.
 
 Generations:
   v2       regime-gated trend following and mean reversion (research: docs/research.md)
+           momentum_top20 was added 2026-12-23 after the honest re-test (same file)
   old-str1 the original chart patterns, kept for watching, never proven
 """
 from dataclasses import dataclass
@@ -56,6 +57,12 @@ def risk_on(d):
 
 SETUPS = [
     # ---- v2: regime-gated relative strength (validated 2018-2026, every 2-year window positive) ----
+    Setup("momentum_top20", "swing",
+          "Top 20 of the 500 most-traded stocks by 6- and 12-month return per unit of volatility (the method of "
+          "NSE's momentum indices), market breadth > 40% and rising. Hold about 4 weeks, stop 3 ATR.",
+          lambda d: (d.mom_pos <= config.MOM_TOP) & risk_on(d),
+          lambda r: _trade("BUY", r.close, r.close - 3 * r.atr, FAR, 21),
+          exit_note="Time exit: sell at the close of the 21st trading day (or at the stop)."),
     Setup("rs_leader_swing", "swing",
           "Top 10% 3-month strength vs Nifty, above 50 EMA, RSI < 70, market breadth > 40% and rising. "
           "Hold about 4 weeks, stop 3 ATR.",
@@ -121,6 +128,9 @@ def walk(o, h, l, c, dates, direction, entry, stop, target, hold_days, trigger=F
     """How did a trade end? Bars start the session AFTER the signal.
 
     Returns (status, date, exit_price, result_r), or None while the trade is still open.
+    trigger=False is a market order at the next open: the scan runs after the close, so the signal's
+    close can no longer be bought. Profit is counted from that open, in units of the planned risk
+    (entry to stop). An open already beyond the stop or the target is not traded.
     trigger=True means a pending order at `entry`: a BUY above the first open is a stop order
     (fills on a touch), a BUY below it is a limit order (fills only if price trades through by
     LIMIT_MARGIN); SELL is mirrored. On the entry day of a triggered order the target is never
@@ -146,6 +156,11 @@ def walk(o, h, l, c, dates, direction, entry, stop, target, hold_days, trigger=F
         if not filled:
             return ("NOT_TRIGGERED", dates[0], None, 0.0)
         entry = float(fill_in)
+    paid = entry if trigger else float(o[0])
+    if (paid <= stop) if buy else (paid >= stop):
+        return ("NOT_TRIGGERED", dates[0], None, 0.0)
+    if target is not None and ((paid >= target) if buy else (paid <= target)):
+        return ("NOT_TRIGGERED", dates[0], None, 0.0)
     risk = abs(entry - stop)
     if risk <= 0:
         return ("NOT_TRIGGERED", dates[0], None, 0.0)
@@ -164,7 +179,7 @@ def walk(o, h, l, c, dates, direction, entry, stop, target, hold_days, trigger=F
     if exit_rule is not None:
         ex = np.asarray(exit_rule[:n], dtype=bool)
         ei = int(np.argmax(ex)) if ex.any() else n
-    r = lambda px: sign * (px - entry) / risk - cost_r
+    r = lambda px: sign * (px - paid) / risk - cost_r
     if si < n and si <= ti and si <= ei:
         fill = stop if (trigger and si == 0) else (min(o[si], stop) if buy else max(o[si], stop))
         return ("SL_HIT", dates[si], float(fill), r(fill))
@@ -188,30 +203,50 @@ def _arrays(d):
             d.index.to_numpy())
 
 
-def backtest_setup(setup: Setup, frames: dict[str, pd.DataFrame]) -> list[tuple]:
-    """frames: symbol -> indicator frame. Returns [(date, result_r, status)] for closed trades.
+def signals(setup: Setup, d: pd.DataFrame) -> pd.Series:
+    """The setup's signal per bar, kept only on days the stock was liquid on that day (not just today)."""
+    s = setup.signal(d).fillna(False)
+    return s & d["liquid"] if "liquid" in d else s
+
+
+def split_factor(con, symbol: str, since: str) -> float:
+    """Price scale change (splits, bonuses) seen for this stock after `since`. Old levels x this = today's scale."""
+    f = 1.0
+    for (ratio,) in con.execute("SELECT ratio FROM splits WHERE symbol=? AND seen_on>?", (symbol, since)):
+        f *= ratio
+    return f
+
+
+def backtest_frame(setup: Setup, d: pd.DataFrame) -> list[tuple]:
+    """One stock's closed trades as [(date, result_r, status)].
     One open trade per symbol at a time, so overlapping signals are not double counted."""
     out = []
-    for d in frames.values():
-        sig = setup.signal(d).fillna(False).to_numpy()
-        ex = setup.exit_rule(d).fillna(False).to_numpy() if setup.exit_rule else None
-        o, h, l, c, dates = _arrays(d)
-        free_from = 0
-        for i in np.flatnonzero(sig):
-            if i < free_from or i + 1 >= len(d):
-                continue
-            lv = setup.levels(d.iloc[i])
-            if not valid_levels(lv):
-                continue
-            res = walk(o[i + 1:], h[i + 1:], l[i + 1:], c[i + 1:], dates[i + 1:], **lv,
-                       exit_rule=None if ex is None else ex[i + 1:], cost_pct=setup.cost_pct)
-            if res is None:
-                break
-            status, end, _, r = res
-            if status != "NOT_TRIGGERED":
-                out.append((dates[i], r, status))
-            free_from = int(np.searchsorted(dates, end)) + 1
+    sig = signals(setup, d).to_numpy()
+    if not sig.any():
+        return out
+    ex = setup.exit_rule(d).fillna(False).to_numpy() if setup.exit_rule else None
+    o, h, l, c, dates = _arrays(d)
+    free_from = 0
+    for i in np.flatnonzero(sig):
+        if i < free_from or i + 1 >= len(d):
+            continue
+        lv = setup.levels(d.iloc[i])
+        if not valid_levels(lv):
+            continue
+        res = walk(o[i + 1:], h[i + 1:], l[i + 1:], c[i + 1:], dates[i + 1:], **lv,
+                   exit_rule=None if ex is None else ex[i + 1:], cost_pct=setup.cost_pct)
+        if res is None:
+            break
+        status, end, _, r = res
+        if status != "NOT_TRIGGERED":
+            out.append((dates[i], r, status))
+        free_from = int(np.searchsorted(dates, end)) + 1
     return out
+
+
+def backtest_setup(setup: Setup, frames: dict[str, pd.DataFrame]) -> list[tuple]:
+    """frames: symbol -> indicator frame. Returns [(date, result_r, status)] for closed trades."""
+    return [t for d in frames.values() for t in backtest_frame(setup, d)]
 
 
 def summarize(results: list[tuple]) -> dict:
@@ -229,9 +264,12 @@ def run_backtest(con, frames: dict[str, pd.DataFrame]) -> list[dict]:
     in-sample years and the final hold-out window (config.OOS_YEARS), with enough trades in each."""
     last = max(d.index[-1] for d in frames.values())
     split = (last - timedelta(days=365 * config.OOS_YEARS)).to_datetime64()
-    rows = []
+    rows, results = [], {s.name: [] for s in SETUPS}
+    for d in frames.values():  # one pass: building a frame costs far more than testing a setup on it
+        for s in SETUPS:
+            results[s.name] += backtest_frame(s, d)
     for s in SETUPS:
-        res = backtest_setup(s, frames)
+        res = results[s.name]
         full, ins, oos = summarize(res), summarize([x for x in res if x[0] < split]), summarize([x for x in res if x[0] >= split])
         ok_n = ins["trades"] >= config.MIN_BACKTEST_TRADES and oos["trades"] >= config.MIN_OOS_TRADES
         ok_edge = (ins["avg_r"] or -1) >= config.MIN_BACKTEST_AVG_R and (oos["avg_r"] or -1) >= config.MIN_BACKTEST_AVG_R
@@ -274,7 +312,9 @@ def grade_open(con, prices: dict[str, pd.DataFrame]) -> int:
                 continue
             after = frame[frame.index > pd.Timestamp(rec["data_as_of"])]
             ex = setup.exit_rule(after).fillna(False).to_numpy() if setup.exit_rule else None
-            res = walk(*_arrays(after), rec["direction"], rec["entry"], rec["stop"], rec["target"],
+            k = split_factor(con, rec["symbol"], rec["data_as_of"])  # levels were set before a split: rescale
+            res = walk(*_arrays(after), rec["direction"], rec["entry"] * k, rec["stop"] * k,
+                       rec["target"] and rec["target"] * k,
                        rec["hold_days"], bool(rec["trigger"]), exit_rule=ex, cost_pct=setup.cost_pct)
             if res:
                 status, end, price, r = res

@@ -29,6 +29,9 @@ MIN_LIVE_TRADES = 30       # auto-disable check needs at least this many live ca
 MIN_LIVE_HIT_RATE = 0.35
 BLEND_AFTER = 20           # blend live stats into confidence after this many live calls
 BACKTEST_PERIOD = "8y"      # long enough to cover several market regimes
+DAILY_PERIOD = "1mo"        # the evening top-up fetch
+MOM_UNIVERSE = 500          # momentum_top20 ranks the 500 most-traded stocks of the day
+MOM_TOP = 20
 
 # Yahoo symbols -> display name. GIFT Nifty is not on Yahoo, so it is shown as unavailable.
 INDICES = {

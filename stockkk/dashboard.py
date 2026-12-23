@@ -233,6 +233,7 @@ def diary_page():
         st.info("Nothing here yet. Entries appear automatically after the daily run.")
         return
     before = len(recs)
+    recs = diary.rescale(recs, q("SELECT symbol, seen_on, ratio FROM splits"))
     recs = diary.drop_repeats(recs).sort_values(["data_as_of", "id"], ascending=False)
     if before > len(recs):
         st.caption(f"{before - len(recs):,} repeat entries left out: the same stock matched again while its earlier "

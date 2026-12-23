@@ -73,7 +73,7 @@ def test_full_run_then_grading(world, monkeypatch):
     con, prices = world
     monkeypatch.setattr(ai, "assess", lambda h, c, m: {"AAA": _a("AAA"), "BBB": _a("BBB", 0, "SKIP")})
     summary = engine.run(con, prices)
-    assert summary["swing"] == "2 ranked, 1 recommended"
+    assert summary["swing"] == "2 ranked, 2 sent to AI, 1 recommended"
     assert summary["intraday"].startswith("NO TRADE")
     assert engine.run(con, prices)["swing"] == "already published"
     more = pd.date_range(prices["AAA"].index[-1] + pd.offsets.BDay(), periods=5, freq="B")
@@ -84,7 +84,7 @@ def test_full_run_then_grading(world, monkeypatch):
     assert con.execute("SELECT status FROM recommendations WHERE symbol='AAA'").fetchone()[0] == "TARGET_HIT"
     # the match the AI skipped is not a recommendation, but its outcome is still followed
     prices["BBB"] = pd.concat([prices["BBB"], pd.DataFrame(
-        {"open": c - 100, "high": c - 99, "low": c - 101, "close": c - 100, "volume": 1e6}, index=more)])
+        {"open": c - 7, "high": c - 6, "low": c - 20, "close": c - 15, "volume": 1e6}, index=more)])
     setups.grade_open(con, prices)
     assert con.execute("SELECT recommended, status FROM candidates WHERE symbol='BBB'").fetchone()[:] == (0, "SL_HIT")
 
@@ -100,6 +100,30 @@ def test_open_stock_is_not_suggested_twice(world, monkeypatch):
     assert con.execute("SELECT COUNT(*) FROM recommendations WHERE status='OPEN'").fetchone()[0] == 2
     assert "already open" in con.execute("SELECT reasoning FROM recommendations WHERE status='NO_TRADE' "
                                          "AND horizon='swing'").fetchone()[0]
+
+
+def test_unproven_matches_skip_the_ai_but_are_still_followed(world, monkeypatch):
+    con, prices = world
+    con.execute("UPDATE setup_stats SET enabled=0")
+    monkeypatch.setattr(ai, "assess", lambda h, c, m: pytest.fail("unproven matches must not cost an AI call"))
+    assert engine.run(con, prices)["swing"] == "2 ranked, 0 sent to AI, 0 recommended"
+    assert [tuple(r) for r in con.execute("SELECT ai_verdict, recommended FROM candidates")] == [("NOT ASSESSED", 0)] * 2
+
+
+def test_cross_sectional_columns_use_that_days_liquidity():
+    idx = pd.date_range("2024-01-01", periods=400, freq="B")
+    def stock(drift, vol):  # noqa: E306
+        c = 100 * np.exp(np.cumsum(np.full(400, drift) + np.tile([0.01, -0.01], 200)))
+        return pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99, "close": c, "volume": vol}, index=idx)
+    late = np.r_[np.full(300, 10.0), np.full(100, 1e6)]  # barely trades for 300 days, then turns liquid
+    nifty = stock(0.001, 0).drop(idx[300])  # the index feed misses one session the stocks have
+    f = engine.build_frames({"UP": stock(0.004, 1e6), "FLAT": stock(-0.001, 1e6), "LATE": stock(0.002, late),
+                             "^NSEI": nifty}, ["UP", "FLAT", "LATE"])
+    assert f["UP"]["breadth"].max() <= 1 and f["UP"]["rs_rank"].iloc[300] == 1  # that day is ranked as usual
+    assert not f["LATE"]["liquid"].iloc[250] and f["LATE"]["liquid"].iloc[-1]
+    assert np.isnan(f["LATE"]["rs_rank"].iloc[250])            # not ranked while illiquid
+    assert f["UP"]["mom_pos"].iloc[-1] == 1 and f["FLAT"]["mom_pos"].iloc[-1] > 1
+    assert f["UP"]["breadth"].iloc[250] == 0.5                 # UP is above its 200-day EMA, FLAT is not, LATE is not counted
 
 
 def test_ai_unavailable_publishes_nothing(world, monkeypatch):
