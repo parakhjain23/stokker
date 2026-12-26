@@ -71,9 +71,10 @@ Candidates (JSON):
 BRIEF_PROMPT = RULES + """
 Write a market brief for an Indian trader for the next session. Exactly these bullets, in this order,
 each ONE line of at most 18 words, starting with "- **Label:**":
-Data date, Nifty 50, Bank Nifty, Market mood, Strong sectors, Weak sectors, World markets, News, Risks, What to do.
+Data date, Nifty 50, Bank Nifty, Market mood, Strong sectors, Weak sectors, World markets, News, Risks.
 Give the number with every claim. "News" and "Risks": the 1-2 that matter most, nothing else.
-"What to do": one plain instruction (for example: wait, or trade small).
+Describe only; give no instruction to buy, sell or trade. Use plain words a beginner knows: say "share of stocks
+in a long uptrend", not "breadth"; say "fear gauge (India VIX)", not just "VIX".
 
 Market data (JSON): {overview}
 Headlines: {headlines}

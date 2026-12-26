@@ -181,3 +181,86 @@ Read this with care:
 
 Not taken: tradelab's exchange data feed (needs a key from its owner), half-size buying by market mode (the
 diary uses one trade size), and its weekly self-review.
+
+
+# Outside evidence and control tests, 2026-12-26
+
+Question asked: are these strategies really profitable? Short answer: nothing here has a high chance of profit.
+The monthly basket has the best support, and even that is weaker than its headline number. The dashboard's
+"Does it work?" page (`explain.HONEST_ANSWER`, `explain.OUTSIDE_EVIDENCE`) says the same in plain words; keep
+the two in step.
+
+## Changes made
+
+- Intraday retired (no live data; SEBI: 71% of individual intraday cash traders lost money in FY23).
+- Dashboard rebuilt around "which strategy, which stock, why". The evening run now stores each match's numbers
+  and the reasons it was not picked (`facts`), and keeps the 20 strongest stocks even when the switch is off.
+- No new strategy was added. Two candidates were tested and neither earned a place (below).
+
+## Control tests on the frozen database (prices to 2026-10-30, charges and slippage as in the basket)
+
+Hold-out = 2024-10-31 to 2026-10-30, never used to choose anything.
+
+Figures are per calendar year, after an independent re-run that reproduced every number to the rupee.
+
+| Rule | Growth a year, full | Worst fall | Hold-out a year |
+|---|---|---|---|
+| Basket as shipped (FIP, trend filter) | +23.0% | -25.3% | +3.5% |
+| Same without the trend filter | +24.4% | -36.4% | +3.0 to +4.0% |
+| NSE-style momentum 30, half-yearly | +24.0% | -37.0% | +1.5 to +4.9% (not robust) |
+| Own all 300 most traded, equal parts | +17.8% | -37.1% | +0.3% |
+| Nifty 50, price only | +9.8% | -38.4% | -2.7% |
+| Low volatility 30 (of 100 most traded) | +11.6% | -29.6% | -2.1% |
+| Own all 100 most traded, equal parts | +13.5% | -38.7% | -1.1% |
+
+Found by the re-run and fixed in `basket.py` on 2026-12-26:
+- Growth a year counted 252 sessions as a year; India has about 247. Now calendar years (about 0.5 points lower).
+- The buy size used the trade day's closing prices of the stocks already held. Now it uses what is known at the
+  open. This is a deviation from tradelab's code; it moves results by well under a point.
+
+Found and not changed:
+- "Equal parts" holds only on the buying day: a holding is never trimmed. With monthly re-weighting the basket
+  makes about 1.5 points a year less.
+- The hold-out starts right after the October 2024 fall. Depending on the start day the basket's last two years
+  are -1.2% to +3.5% a year: call it flat.
+
+What this says:
+- Most of the basket's lead over the Nifty 50 is the lead of mid-sized stocks in general: owning all 300
+  equally made +18.2% a year. The basket's monthly edge over that control is +0.25% a month, t = 0.4. Not
+  distinguishable from luck on 83 months.
+- The trend filter cut the worst fall (-25% against -36%) and did not add return. That matches the outside
+  evidence: it is crash protection.
+- Low volatility did not beat its own equal-weight control in any window. Not added.
+- All of it rests on Yahoo data that holds only today's survivors. Treat every number as an upper bound.
+
+## Outside evidence (web research, December 2026)
+
+- Momentum: IIM Ahmedabad's Indian factor data shows winners minus losers at about 9% a year since 1994 before
+  costs, with crashes of 30% to 40%. Among large stocks since 2010 the gap is small and not significant.
+- Live against back-filled: Nifty200 Momentum 30 (launched August 2020) made 18.4% a year since its 2005 base,
+  but trailed the Nifty 50 over the 1, 3 and 5 years to November 2026 and fell about 31.5% from September 2024
+  to April 2025. Across NSE's factor indices the median extra return over the Nifty 50 shrank from about 5.6
+  points a year in back-filled history to about 0.9 live.
+- Momentum's live record, price return from NSE daily files, launch (25 Aug 2020) to 24 Dec 2026: Momentum 30
+  15.5% a year, Nifty 200 14.8%, Nifty 500 15.5%, Nifty 50 13.3%. On 24 Dec 2026 it was 20.9% below its 27 Sep
+  2024 peak. The IIMA momentum factor was negative in 10 of the 31 calendar years 1995 to 2025.
+- Unverified but relevant (one blog backtest, 2006 to 2025): the Indian momentum premium sat in the less-traded
+  half of momentum stocks and vanished in the most-traded half. Our basket picks from the 300 most traded.
+- NSE's own test: quarterly rebalancing of Momentum 30 returned less than half-yearly (17.1% against 19.2% a
+  year since 2005) with more churn, though quarterly was ahead over 1 and 3 years and for the midcap index. It
+  says nothing direct about a 4-week rule; `momentum_top20` should still be treated as an experiment.
+- A 200-day cash rule on Momentum 30 (2006 to 2026): worst fall 36% instead of 68%, return about the same, and
+  lower than buy-and-hold once a 0.3% cost per switch or zero interest on cash is assumed.
+- Low volatility and quality indices: about level with or behind the index since launch.
+- Technical trading rules: do not survive costs in large samples. Agrees with our failed `-old-str1` patterns.
+- SPIVA India, 10 years to June 2026: 74% of large-cap and 82% of mid and small-cap active funds trailed their index.
+- Tax: 20% on gains within 12 months, 12.5% above ₹1.25 lakh after. A monthly 30-stock basket needs roughly
+  2 to 4 points a year over the index to tie with an index fund, and is impractical under about ₹3 to 5 lakh.
+
+## Known weak spot, not fixed here
+
+Survivorship and bad adjustments in Yahoo data (dead companies missing; at least eight demergers among the 300
+most traded show as false falls of 50% to 80%, for example Vedanta, Raymond, Quess, Tata Motors). The size of
+the bias cannot be measured with this data.
+The fix is to rebuild history from NSE bhavcopy files and to cross-check Yahoo against NSE each night.
+

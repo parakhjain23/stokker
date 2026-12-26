@@ -96,12 +96,6 @@ SETUPS = [
           "High win rate, small edge.",
           lambda d: (d.rsi2 < 5) & (d.close > d.ema50) & (d.ema50 > d.ema200),
           lambda r: _trade("BUY", r.close, r.close - 2 * r.atr, 0.5, 5)),
-    Setup("leader_dip_intraday", "intraday",
-          "Top 10% strength stock, 2-day RSI < 30: limit buy 0.5 ATR below the last close for the next session, "
-          "exit at the close. Cannot be proven with daily data; shown for watching only.",
-          lambda d: (d.rs_rank > 0.9) & (d.rsi2 < 30),
-          lambda r: _trade("BUY", r.close - 0.5 * r.atr, r.close - 1.5 * r.atr, 1.0, 1, True),
-          exit_note="Square off at the close of the session.", cost_pct=COST_INTRADAY),
     # ---- old-str1: original patterns, kept for watching ----
     Setup("volume_breakout-old-str1", "swing",
           "Close above 20-day high on 1.5x average volume, above 50 EMA",
@@ -121,16 +115,27 @@ SETUPS = [
           lambda d: (d.macd_hist > 0) & (d.macd_hist.shift(1) <= 0) & (d.macd < 0)
           & (d.close > d.ema20) & (d.volume > d.vol20),
           lambda r: _trade("BUY", r.close, r.close - 1.5 * r.atr, 2.0, 15), generation="old-str1"),
-    Setup("nr7_breakout-old-str1", "intraday",
-          "Narrowest range of 7 days: trade the break of today's range next session, with the 50 EMA trend",
-          lambda d: d.nr7 & d.ema50.notna() & (d.volume > 0.5 * d.vol20),
-          _nr7_levels, cost_pct=COST_INTRADAY, generation="old-str1"),
     Setup("high52_momentum-old-str1", "longterm",
           "Within 2% of 52-week high, 50 EMA above 200 EMA, fixed 2:1 target",
           lambda d: (d.close >= 0.98 * d.high52) & (d.ema50 > d.ema200),
           lambda r: _trade("BUY", r.close, r.close - 4 * r.atr, 2.0, 120), generation="old-str1"),
 ]
-BY_NAME = {s.name: s for s in SETUPS}
+
+# Retired 2026-12-26: intraday ideas cannot be traded or proven on end-of-day data. Not scanned or backtested any
+# more; kept only so the rows they already left in the diary can still be closed.
+RETIRED = [
+    Setup("leader_dip_intraday", "intraday",
+          "Top 10% strength stock, 2-day RSI < 30: limit buy 0.5 ATR below the last close for the next session, "
+          "exit at the close. Cannot be proven with daily data; shown for watching only.",
+          lambda d: (d.rs_rank > 0.9) & (d.rsi2 < 30),
+          lambda r: _trade("BUY", r.close - 0.5 * r.atr, r.close - 1.5 * r.atr, 1.0, 1, True),
+          exit_note="Square off at the close of the session.", cost_pct=COST_INTRADAY),
+    Setup("nr7_breakout-old-str1", "intraday",
+          "Narrowest range of 7 days: trade the break of today's range next session, with the 50 EMA trend",
+          lambda d: d.nr7 & d.ema50.notna() & (d.volume > 0.5 * d.vol20),
+          _nr7_levels, cost_pct=COST_INTRADAY, generation="old-str1"),
+]
+BY_NAME = {s.name: s for s in [*SETUPS, *RETIRED]}
 
 
 def walk(o, h, l, c, dates, direction, entry, stop, target, hold_days, trigger=False, exit_rule=None,
@@ -307,7 +312,7 @@ def run_backtest(con, frames: dict[str, pd.DataFrame]) -> list[dict]:
 def grade_open(con, prices: dict[str, pd.DataFrame]) -> int:
     """Close OPEN recommendations whose stop, target, exit rule, trigger window or hold period is resolved."""
     from stockkk import indicators
-    by_name = {s.name: s for s in SETUPS}
+    by_name = {s.name: s for s in [*RETIRED, *SETUPS]}
     done = {}
     # the matches that were not recommended are graded the same way, for the diary's comparison view
     for table, where in (("recommendations", "status='OPEN'"), ("candidates", "status='OPEN' AND recommended=0")):

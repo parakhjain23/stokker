@@ -14,8 +14,8 @@ AI_BATCH = 20              # candidates per Gemini call
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-HORIZONS = ("intraday", "swing", "longterm")
-MIN_RR = {"intraday": 1.0, "swing": 0.5, "longterm": 1.0}  # only for setups with a fixed target
+HORIZONS = ("swing", "longterm")  # intraday was retired on 2026-12-26: end-of-day data cannot trade it
+MIN_RR = {"swing": 0.5, "longterm": 1.0}  # only for setups with a fixed target
 MIN_EXPECTED_R = 0.05      # publish only if expected R-multiple after AI adjustment beats this
 BREADTH_MIN = 0.40         # trend strategies trade only when >40% of stocks are above their 200-day average
 MAX_AI_ADJ = 15            # Gemini may move win probability by at most this many points

@@ -55,6 +55,14 @@ def features(prices, symbols, idx: pd.DatetimeIndex, rows: list[int]) -> dict:
     return {"symbols": symbols, "rows": {r: k for k, r in enumerate(rows)}, **out}
 
 
+def day_shares(close: pd.Series, idx: pd.DatetimeIndex) -> dict:
+    """For the page: the latest close, and the share of up and down days in the window the steadiness score uses
+    (sessions 21 to 251 back, as in features())."""
+    r = close.pct_change().reindex(idx).iloc[-252:-21].dropna()
+    return {"last": round(float(close.iloc[-1]), 2), "up_days_pct": round(float((r > 0).mean() * 100), 1),
+            "down_days_pct": round(float((r < 0).mean() * 100), 1)}
+
+
 def select(f: dict, row: int, held: list[str]) -> dict:
     """The basket at one month-end. Pure: the same features and holdings give the same answer."""
     k = f["rows"][row]
@@ -111,6 +119,7 @@ def run(prices, f: dict, idx: pd.DatetimeIndex, nifty: pd.Series | None, start=N
                                "charges": round(fee, 2), "pnl_pct": round((price / p["price"] - 1) * 100, 2)})
                 del pos[s]
                 pending.discard(s)
+        total = worth()  # what is known at the open: cash after the exits, holdings at their previous close
         for s, p in list(pos.items()):
             b = bar(s, t)
             if not np.isnan(b[3]):
@@ -127,7 +136,6 @@ def run(prices, f: dict, idx: pd.DatetimeIndex, nifty: pd.Series | None, start=N
                     pending.discard(s)
         if sel is not None:
             skipped = []
-            total = worth()
             for s in sel["picked"] if on else []:
                 if s in pos:
                     continue
@@ -158,7 +166,7 @@ def summary(res: dict, nifty: pd.Series | None) -> dict | None:
     if len(res["nav"]) < 2:
         return None
     v = pd.Series([n[1] for n in res["nav"]], index=[n[0] for n in res["nav"]])
-    years = len(v) / 252
+    years = max((v.index[-1] - v.index[0]).days, 1) / 365.25  # calendar years: India has about 247 sessions a year
     r = v.pct_change().dropna()
     grow = lambda s: (s.iloc[-1] / s.iloc[0]) ** (1 / years) - 1  # noqa: E731
     fall = lambda s: float((s / s.cummax() - 1).min())  # noqa: E731
@@ -175,6 +183,12 @@ def summary(res: dict, nifty: pd.Series | None) -> dict | None:
         yearly = (ends / ends.shift(1).fillna(both.iloc[0]) - 1) * 100
         out["yearly"] = [{"year": int(y), "basket_pct": round(row.basket, 1), "nifty_pct": round(row.nifty, 1)}
                          for y, row in yearly.iterrows()]
+        if years > 4:  # the newest 2 years on their own: the long average hides a weak recent stretch
+            new = both[both.index >= both.index[-1] - pd.DateOffset(years=2)]
+            out["recent"] = {"from": str(new.index[0].date()), "to": str(new.index[-1].date()),
+                             **{f"{k}growth_pct": round(((new[c].iloc[-1] / new[c].iloc[0]) ** 0.5 - 1) * 100, 1)
+                                for k, c in (("", "basket"), ("nifty_", "nifty"))},
+                             "worst_fall_pct": round(fall(new.basket) * 100, 1)}
         monthly = both.groupby([both.index.year, both.index.month]).last()
         out["curve"] = [{"month": f"{y}-{m:02d}", "basket": round(row.basket), "nifty": round(row.nifty / n.iloc[0] * B["capital"])}
                         for (y, m), row in monthly.iterrows()]
@@ -192,7 +206,8 @@ def refresh(con, frames) -> str:
     today = select(f, last, [h["symbol"] for h in paper["holdings"]])
     up, note = trend(nifty, idx[last])
     ranking = [{"rank": today["rank"][s], "symbol": s, "ret_12_1_pct": round(row.ret * 100, 1),
-                "smoothness": round(row.idv, 3), "traded_cr": round(row.med / 1e7, 1), "in_basket": s in today["picked"]}
+                "smoothness": round(row.idv, 3), "traded_cr": round(row.med / 1e7, 1), "in_basket": s in today["picked"],
+                **day_shares(prices[s]["close"], idx)}
                for s, row in today["smooth"].head(B["buffer"]).iterrows()]
     held = {h["symbol"] for h in paper["holdings"]}
     month_end = (idx[last] + pd.offsets.BDay()).month != idx[last].month  # ponytail: no holiday calendar; a holiday on

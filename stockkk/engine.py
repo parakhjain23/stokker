@@ -114,7 +114,7 @@ def market_mode(h) -> tuple[str, str]:
     if not h.trend_on:
         return "sit out", "the Nifty 50 is below its 200-day average"
     if h.above200 < config.SIT_OUT_ABOVE200:
-        return "sit out", f"only {a200}% of stocks are above their 200-day average"
+        return "sit out", f"only {a200}% of stocks are above their plain 200-day average"
     if h.above50 < config.TEST_SMALL_ABOVE50:
         return "test small", f"only {a50}% of stocks are above their 50-day average"
     if h.highs <= h.lows:
@@ -128,8 +128,11 @@ def regime(frames: dict) -> dict:
     on = b > config.BREADTH_MIN and b > b_sma
     health = getattr(frames, "health", None)
     mode, why = market_mode(health.iloc[-1]) if health is not None and len(health) else (None, None)
+    h = health.iloc[-1] if health is not None and len(health) else None
+    counts = {} if h is None else {"above50_pct": round(h.above50 * 100), "above200_pct": round(h.above200 * 100),
+                                   "new_highs": int(h.highs), "new_lows": int(h.lows), "nifty_trend_up": bool(h.trend_on)}
     return {"risk_on": on, "breadth_pct": round(b * 100, 1), "breadth_20d_avg_pct": round(b_sma * 100, 1),
-            "mode": mode, "mode_why": why,
+            "mode": mode, "mode_why": why, **counts,
             "note": ("RISK-ON: most stocks are in uptrends and breadth is improving; trend strategies active."
                      if on else f"RISK-OFF: only {b:.0%} of stocks are above their 200-day average"
                      f"{' and breadth is falling' if b <= b_sma else ''}. Trend strategies stand aside.")}
@@ -177,8 +180,10 @@ def _win_stats(st: dict) -> tuple[float, float]:
     return p, r
 
 
-def find_candidates(frames: dict, uni: pd.DataFrame, stats: dict, as_of) -> dict[str, list[dict]]:
-    """Every stock matching any backtested setup on the latest bar. Stale symbols are excluded (AE1)."""
+def find_candidates(frames: dict, uni: pd.DataFrame, stats: dict, as_of, strongest: list | None = None) -> dict[str, list[dict]]:
+    """Every stock matching any backtested setup on the latest bar. Stale symbols are excluded (AE1).
+    `strongest`, if given, is filled with today's top momentum stocks whether or not the market switch lets
+    them be bought, so the dashboard can always show who they are."""
     info = uni.drop_duplicates("symbol").set_index("symbol")
     live = [(s, st, *_win_stats(st)) for s in setups.SETUPS
             if (st := stats.get(s.name)) and st["hit_rate"] is not None]
@@ -191,6 +196,10 @@ def find_candidates(frames: dict, uni: pd.DataFrame, stats: dict, as_of) -> dict
         if d.index[-1] != as_of:
             continue
         row = d.iloc[-1]
+        if strongest is not None and row.get("mom_pos", np.inf) <= config.MOM_TOP and bool(row.get("liquid", True)):
+            strongest.append({"symbol": sym, "name": info.at[sym, "name"], "industry": industry,
+                              "stop": None if pd.isna(row.atr) else round(row.close - 3 * row.atr, 2),
+                              "indicators": indicators.snapshot(row)})
         for setup, st, p, r in live:
             if not bool(setups.signals(setup, d).iloc[-1]):
                 continue
@@ -281,26 +290,60 @@ def score(c: dict, a) -> tuple[float, float]:
     return round(win, 1), round(c["backtest_avg_r"] + adj / 100 * ((c["rr"] or 1.0) + 1), 2)
 
 
-def publish(con, horizon: str, cands: list[dict], assessed: dict, as_of: str, regime_note: str = "") -> int:
+def blockers(c: dict, a, win: float, exp_r: float, horizon: str) -> list[str]:
+    """Why a match is not a suggestion, in plain words. Empty = it passes every test."""
+    out = []
+    if not c["setup_proven"]:
+        out.append("its strategy failed the test on past prices")
+    elif a is None:
+        out.append("the AI check did not run for it")
+    elif a.verdict != "TAKE":
+        out.append("the AI check said skip")
+    if c.get("health") == "weak":
+        out.append("the company's numbers are weak")
+    if win < config.MIN_WIN_PROB * 100:
+        out.append(f"its strategy's past win rate is under {config.MIN_WIN_PROB:.0%}")
+    if c["rr"] is not None and c["rr"] < config.MIN_RR[horizon]:
+        out.append("the possible gain is too small for the risk")
+    if exp_r < config.MIN_EXPECTED_R:
+        out.append("the expected profit is too small")
+    return out
+
+
+def facts(c: dict, a, blocked: list[str], market: dict | None = None) -> str:
+    """The numbers behind one match, kept as JSON so the dashboard can explain it (stockkk/explain.py).
+    `market` is that day's market state: the overview is overwritten every evening, an old match must keep its own."""
+    return json.dumps({
+        "market": market and {k: market.get(k) for k in ("risk_on", "mode", "mode_why", "breadth_pct")},
+        "industry": c.get("industry"), "sector_ret20_pct": c.get("sector_ret20_pct"),
+        "indicators": c.get("indicators"), "fundamentals": c.get("fundamentals"), "health_note": c.get("health_note"),
+        "past": {"win_prob": c.get("backtest_win_prob"), "avg_r": c.get("backtest_avg_r"), "trades": c.get("backtest_trades")},
+        "entry_type": c.get("entry_type"), "news": (c.get("news") or [])[:5],
+        "ai": None if a is None else {"adj": a.confidence_adj, "technical": a.technical, "fundamental": a.fundamental,
+                                      "news": a.news},
+        "blocked": blocked}, default=str)
+
+
+def publish(con, horizon: str, cands: list[dict], assessed: dict, as_of: str, regime_note: str = "",
+            market: dict | None = None) -> int:
     """Rank every candidate (1 = highest win chance) and store the list. Publish as tracked calls
     only those that clear the quality bar; if none do, publish NO TRADE (R11, R12)."""
     rows = []
     for c in cands:
         a = assessed.get(c["symbol"])
         win, exp_r = score(c, a)
-        ok = (c["setup_proven"] and a is not None and a.verdict == "TAKE" and c.get("health") != "weak"
-              and win >= config.MIN_WIN_PROB * 100
-              and (c["rr"] is None or c["rr"] >= config.MIN_RR[horizon]) and exp_r >= config.MIN_EXPECTED_R)
-        rows.append((c, a, win, exp_r, ok))
+        blocked = blockers(c, a, win, exp_r, horizon)
+        rows.append((c, a, win, exp_r, blocked))
     rows.sort(key=lambda x: (x[2], x[3]), reverse=True)
     held = {r[0] for r in con.execute("SELECT symbol FROM recommendations WHERE horizon=? AND status='OPEN'", (horizon,))}
     n = repeats = 0
-    for rank, (c, a, win, exp_r, ok) in enumerate(rows, 1):
+    for rank, (c, a, win, exp_r, blocked) in enumerate(rows, 1):
+        ok = not blocked
         common = {"created_at": db.now(), "horizon": horizon, "symbol": c["symbol"], "name": c["name"],
                   "direction": c["direction"], "entry": c["entry"], "stop": c["stop"], "target": c["target"],
                   "rr": c["rr"], "hold_days": c["hold_days"], "trigger": int(c["trigger"]), "setup": c["setup"],
                   "exit_note": c["exit_note"], "reasoning": a.reasoning if a else "Not assessed by AI.",
-                  "invalidation": a.invalidation if a else None, "data_as_of": as_of}
+                  "invalidation": a.invalidation if a else None, "data_as_of": as_of, "facts": facts(c, a, blocked, market)}
         _insert(con, "candidates", {**common, "rank": rank, "setup_proven": int(c["setup_proven"]),
                                     "win_prob": win, "expected_r": exp_r,
                                     "ai_verdict": a.verdict if a else "NOT ASSESSED", "recommended": int(ok),
@@ -339,7 +382,15 @@ def run(con, prices: dict | None = None) -> dict:
               "breadth": overview["breadth"],
               "top_sectors": overview["sectors"][:3], "bottom_sectors": overview["sectors"][-3:]}
     stats = {r["setup"]: dict(r) for r in con.execute("SELECT * FROM setup_stats")}
-    cands = find_candidates(frames, uni, stats, as_of)
+    strongest = []
+    cands = find_candidates(frames, uni, stats, as_of, strongest)
+    try:  # company numbers and news for the 20, so the list explains itself on days nothing is bought
+        strongest = enrich(con, "swing", strongest)
+    except Exception:
+        log.exception("could not add company numbers to the strongest list")
+    db.set_meta(con, "strongest", json.dumps({
+        "as_of": as_of_s, "switch_on": overview["regime"]["risk_on"],
+        "rows": sorted(strongest, key=lambda x: x["indicators"]["mom_pos"])}, default=str))
     summary = {}
     for h in config.HORIZONS:
         if con.execute("SELECT 1 FROM recommendations WHERE horizon=? AND data_as_of=?", (h, as_of_s)).fetchone():
@@ -367,13 +418,22 @@ def run(con, prices: dict | None = None) -> dict:
             continue  # nothing stored; next run retries
         db.set_meta(con, f"ai_status_{h}", "ok")
         reg = overview["regime"]
-        n = publish(con, h, top + watch, assessed, as_of_s, "" if reg["risk_on"] else reg["note"])
+        n = publish(con, h, top + watch, assessed, as_of_s, "" if reg["risk_on"] else reg["note"], reg)
         summary[h] = f"{len(top) + len(watch)} ranked, {len(top)} sent to AI, {n} recommended"
     try:  # the basket is a separate page: a fault in it must not stop the daily calls
         summary["basket"] = basket.refresh(con, frames)
     except Exception as e:
         log.exception("basket refresh failed")
         summary["basket"] = f"failed: {e}"
+    try:  # a look at each ranked company for the page; the basket's rule never reads these
+        b = json.loads(db.get_meta(con, "basket")[0])
+        names = uni.drop_duplicates("symbol").set_index("symbol")["name"]
+        for r in b["ranking"]:
+            r["name"] = names.get(r["symbol"], r["symbol"])
+        enrich(con, "swing", b["ranking"])
+        db.set_meta(con, "basket", json.dumps(b, default=str))
+    except Exception:
+        log.exception("could not add company numbers to the basket ranking")
     return summary
 
 

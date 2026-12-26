@@ -145,10 +145,12 @@ def rescaled(con, symbol: str, df: pd.DataFrame) -> float | None:
     return ratio if abs(ratio - 1) > 0.02 else None
 
 
-def fetch_prices(con, symbols: list[str], period: str, use_fallback: bool = True) -> dict:
+def fetch_prices(con, symbols: list[str], period: str, use_fallback: bool = True, record_splits: bool | None = None) -> dict:
     """Fetch and store daily bars. Returns {'ok': n, 'failed': [symbols]}.
     A stock whose stored history no longer matches (split or bonus) gets its full history fetched again;
     otherwise the old rows would sit at the old price scale and look like a crash."""
+    if record_splits is None:  # the evening top-up sees a split the day it happens; longer look-backs say so themselves
+        record_splits = period == config.DAILY_PERIOD
     raw_idx = _download(["^NSEI"], period)
     idx = _normalize_yf(raw_idx["^NSEI"] if not raw_idx.empty else raw_idx)
     index_ret = pd.Series(idx["close"].pct_change().values, index=idx.index) if not idx.empty else None
@@ -175,7 +177,7 @@ def fetch_prices(con, symbols: list[str], period: str, use_fallback: bool = True
                 continue
             if period != config.BACKTEST_PERIOD and (ratio := rescaled(con, s, df)):
                 resplit.append(s)
-                if period == config.DAILY_PERIOD:  # seen the day it happened: open calls made earlier get rescaled
+                if record_splits:  # open calls made earlier get rescaled
                     con.execute("INSERT INTO splits VALUES (?,?,?)", (s, str(df.index[-1]), ratio))
             store(con, s, df, source)
             set_status(con, s, True, reason)

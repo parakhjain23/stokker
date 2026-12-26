@@ -1,8 +1,25 @@
 # Stockkk: Indian stock research (paper trading only)
 
 Scans every NSE stock trading over ₹1 crore a day, each evening, with coded, backtested setups.
-Gemini judges the matches of proven strategies. The dashboard ranks all matches by win chance, shows the
-calls that pass the quality bar (or NO TRADE), and tracks how past calls did.
+Gemini judges the matches of proven strategies. The dashboard shows the stocks under each strategy with the
+reason beside each one, says plainly whether a strategy works, and tracks how past calls did.
+
+There is no intraday part: the data is end-of-day only. The two intraday setups were retired on 2026-12-26
+(`setups.RETIRED`) and are kept only so their old diary rows can still be closed.
+
+## The dashboard
+
+Five pages, written for a beginner. The words come from `stockkk/explain.py`, the charts from `stockkk/charts.py`.
+
+- **Today**: one line saying if there is anything to do, the market mood, and each strategy's top stocks.
+- **Strategies and stocks**: a tab per strategy in use (rule, record, every stock, full reason card), a tab for
+  the switched-off strategies, and a stock finder.
+- **Does it work?**: the honest answer, the basket against the Nifty, every strategy against the test, outside evidence.
+- **Practice trades**: every paper trade, never edited.
+- **Help and more**: how to use it, the words, market numbers, news, job status.
+
+Every stock has one of four statuses: Buy idea, Owned, Waiting, Not picked. The evening run stores the numbers
+behind each match (`facts` column) so the reason shown is the real one, never a guess.
 
 Not investment advice. It uses free, delayed end-of-day data (Yahoo Finance, with NSE as fallback).
 On Gemini's free tier, Google may use your prompts for training. Only public market data is sent.
@@ -27,7 +44,7 @@ Schedule:
 
 ## How a recommendation is made
 
-1. Thirteen coded strategies are backtested on 8 years of data, net of real Indian charges and slippage for a
+1. Eleven coded strategies are backtested on 8 years of data, net of real Indian charges and slippage for a
    ₹10,000 trade (`stockkk/costs.py`, about 0.8% to buy and sell). The test is kept honest: a trade is
    bought at the next day's open (the scan runs after the close), and only in stocks that were liquid on that day.
    A strategy is active only if it is profitable both in the first 6 years and in the last 2 (the hold-out).
@@ -48,7 +65,7 @@ Schedule:
 
 ## Monthly basket
 
-A separate paper portfolio (`stockkk/basket.py`, page "Monthly basket"), ported from tradelab's FIP rule.
+A separate paper portfolio (`stockkk/basket.py`, shown as "Steady climbers"), ported from tradelab's FIP rule.
 On the last trading day of each month: from the 300 most traded shares take the 100 that rose most over
 12 months (skipping the last month), hold the 30 that rose most steadily, keep a holding while it stays in the
 top 45, and trade at the next open. When the Nifty 50 is below its 200-day average, hold cash.
@@ -57,7 +74,7 @@ would hold if the month ended today, and the same rule on past prices against th
 
 ## Market mode
 
-Shown in the regime banner and given to Gemini, tradelab's rule: Nifty below its 200-day average or under 30% of
+Shown in the market mood box and given to Gemini, tradelab's rule: Nifty below its 200-day average or under 30% of
 stocks above theirs = sit out; under 40% above their 50-day average = test small; new 52-week lows at or above
 new highs = tired; otherwise full. It does not switch strategies on or off: `momentum_top20_soft` tested that
 and failed the hold-out (see `docs/research.md`).

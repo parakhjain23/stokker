@@ -5,7 +5,7 @@
 """
 import argparse
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 
@@ -49,12 +49,18 @@ def job_eod(con):
     fetched = {"ok": 0, "failed": []}
     # One-off: a 6-month look-back finds the splits and bonuses that happened before split handling existed.
     resync = not db.get_meta(con, "history_resynced")[0]
-    for group, period in ((new, config.BACKTEST_PERIOD), (old, "6mo" if resync else config.DAILY_PERIOD)):
+    # After a long stop (or the one-off resync) a one-month top-up would leave a hole, so look back six months.
+    # Measured on the stocks: only this job writes them (the morning job refreshes the indices on its own).
+    last = con.execute("SELECT MAX(date) FROM prices WHERE symbol NOT LIKE '^%' AND symbol NOT LIKE '%=%'").fetchone()[0]
+    stale = resync or (bool(last) and (date.today() - date.fromisoformat(last[:10])).days > 20)
+    topup = "6mo" if stale else config.DAILY_PERIOD
+    for group, period in ((new, config.BACKTEST_PERIOD), (old, topup)):
         if group:
-            r = data.fetch_prices(con, group, period)
+            # after a long stop a split in the gap must still rescale the open diary trades; the one-off resync must not
+            r = data.fetch_prices(con, group, period, record_splits=period == topup and not resync)
             fetched["ok"] += r["ok"]
             fetched["failed"] += r["failed"]
-    idx_period = config.DAILY_PERIOD if counts.get("^NSEI", 0) >= 200 else config.BACKTEST_PERIOD
+    idx_period = topup if counts.get("^NSEI", 0) >= 200 else config.BACKTEST_PERIOD
     data.fetch_prices(con, list(config.INDICES), idx_period, use_fallback=False)
     known = {r[0] for r in con.execute("SELECT setup FROM setup_stats")}
     if resync:

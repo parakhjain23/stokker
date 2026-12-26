@@ -82,3 +82,11 @@ def test_health_counts_families_and_weak_blocks_a_call():
     assert engine.health({**good, "debt_to_equity": 150})[0] == "ok"
     assert engine.health({"roe": 0.05, "debt_to_equity": 150, "sector": "Financial Services"})[0] == "unknown"  # lender
     assert engine.health({"roe": None})[0] == "unknown"
+
+
+def test_day_shares_counts_the_same_window_as_the_steadiness_score():
+    idx = pd.bdate_range("2024-01-01", periods=300)
+    close = pd.Series(100.0 + np.arange(300), idx)  # up every day
+    close.iloc[-10:] = 50  # the newest month is left out, so this drop must not count
+    d = basket.day_shares(close, idx)
+    assert d == {"last": 50.0, "up_days_pct": 100.0, "down_days_pct": 0.0}

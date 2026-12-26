@@ -74,7 +74,7 @@ def test_full_run_then_grading(world, monkeypatch):
     monkeypatch.setattr(ai, "assess", lambda h, c, m: {"AAA": _a("AAA"), "BBB": _a("BBB", 0, "SKIP")})
     summary = engine.run(con, prices)
     assert summary["swing"] == "2 ranked, 2 sent to AI, 1 recommended"
-    assert summary["intraday"].startswith("NO TRADE")
+    assert summary["longterm"].startswith("NO TRADE") and "intraday" not in summary
     assert engine.run(con, prices)["swing"] == "already published"
     more = pd.date_range(prices["AAA"].index[-1] + pd.offsets.BDay(), periods=5, freq="B")
     c = np.linspace(205, 215, 5)
@@ -156,3 +156,16 @@ def test_weak_company_is_ranked_but_never_recommended():
     assert engine.publish(con, "swing", cands, {"A": _a("A"), "B": _a("B")}, "2026-12-23") == 1
     assert [tuple(r) for r in con.execute("SELECT symbol, health, recommended FROM candidates ORDER BY symbol")] == [
         ("A", "weak", 0), ("B", "ok", 1)]
+
+
+def test_strongest_list_is_kept_even_when_nothing_is_bought(world, monkeypatch):
+    import json
+    con, prices = world
+    c = np.linspace(100, 130, 300)  # a different climb from AAA, so the two can be ranked
+    prices["BBB"] = prices["BBB"].assign(open=c, high=c + 1, low=c - 1, close=c)
+    monkeypatch.setattr(ai, "assess", lambda h, c, m: {})
+    engine.run(con, prices)
+    s = json.loads(db.get_meta(con, "strongest")[0])
+    assert s["as_of"] == "2026-02-24" and {r["symbol"] for r in s["rows"]} == {"AAA", "BBB"}
+    assert [r["indicators"]["mom_pos"] for r in s["rows"]] == [1, 2]  # strongest first
+    assert s["rows"][0]["stop"] < s["rows"][0]["indicators"]["close"]
